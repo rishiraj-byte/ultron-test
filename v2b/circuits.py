@@ -21,11 +21,14 @@ drawn ones also write to the stream, and attention moves it about; neither is
 drawn.
 
 HOOKS ONLY WATCH. Probe records means while a percept runs and is removed
-after it; no module's output is changed.
+after it; no module's output is changed. It also notes when each region really
+ran: BRAIN 3D flashes a lobe at the moment it computes, and prints how long it
+took under the slowed-down replay.
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -102,9 +105,35 @@ class Probe:
     """While open, records what went into and came out of the drawn layers:
     each unit's mean over the tokens (or cells) of the first sample."""
 
-    def __init__(self, brain):
+    def __init__(self, brain, now: dict | None = None):
         self.brain, self.handles = brain, []
         self.seen: dict = {}
+        #  region -> [[started, finished], ...] in ms since the probe opened.
+        self.runs: dict = {}
+        #  region -> when it last computed (monotonic), for whoever is watching live.
+        self.now = {} if now is None else now
+
+    def _clock(self, region, first, last=None) -> None:
+        """Notes when `region` runs: from `first` starting to `last` finishing.
+        The GPU is waited for on both sides, or this would time the queueing."""
+        def mark():
+            if self.brain.device.type == "cuda":
+                torch.cuda.synchronize()
+            self.now[region] = time.monotonic()
+            return 1000 * (time.perf_counter() - self.opened)
+
+        def start(_, inputs):
+            #  The dorsal stream and STS run on zeros when their sense is
+            #  missing. That is no signal, so it is not a run.
+            if any(torch.is_tensor(x) and x.is_floating_point() and bool(x.any()) for x in inputs):
+                self.runs.setdefault(region, []).append([mark(), None])
+
+        def end(*_):
+            rows = self.runs.get(region)
+            if rows and rows[-1][1] is None:
+                rows[-1][1] = mark()
+        self.handles.append(first.register_forward_pre_hook(start))
+        self.handles.append((last or first).register_forward_hook(end))
 
     def _watch(self, key, module, take) -> None:
         def hook(_, inputs, output):
@@ -115,12 +144,15 @@ class Probe:
         self.handles.append(module.register_forward_hook(hook))
 
     def __enter__(self):
+        self.opened = time.perf_counter()
+
         def into(i, o):
             return i[0]
 
         def out(i, o):
             return o
         for lobe, (blocks, _) in lobes(self.brain).items():
+            self._clock(lobe, blocks[0], blocks[-1])
             for index in drawn_blocks(blocks):
                 up, down = mlp_of(blocks[index])
                 self._watch((lobe, index, "in"), up, into)
@@ -138,6 +170,15 @@ class Probe:
         self._watch("POT.out", cx.pot.correct, out)
         self._watch("TRN.in", cx.thalamus.trn, into)
         self._watch("TRN.out", cx.thalamus.trn, out)
+        #  Frontal has no module of its own to time: naming is one product of
+        #  POT's vector with the names' vectors, right after POT finishes.
+        for region, first, last in (
+                ("pulvinar", cx.thalamus.pulvinar, None), ("LGN", cx.thalamus.LGN, None),
+                ("MGN", cx.thalamus.MGN, None), ("thalamus", cx.thalamus.trn, None),
+                ("dorsal", cx.dorsal, None), ("STS", cx.sts, None), ("POT", cx.pot, None),
+                ("hippocampus", self.brain.entorhinal.project, self.brain.ca1.comparator),
+                ("amygdala", self.brain.amygdala.net, None)):
+            self._clock(region, first, last)
         return self
 
     def __exit__(self, *_):

@@ -57,6 +57,8 @@ python -m v2b.lessons 1..7               # learn it by poking it -- see LEARN.md
 
 It needs `pyarrow` for Tiny-ImageNet, ImageNet, AudioSet, FSD50K and Imagenette (`pip install pyarrow`), and `numba` for the dashboard's BRAIN 3D tab (`pip install numba`). That tab's brain surface is built once with `python -m v2b.brain_surface` (needs `scipy`; downloads 11.5 MB). The ImageNet photos are fetched once with `python -c "from v2b import data; data.fetch_imagenet()"`.
 
+**New here? [BRAIN.md](BRAIN.md)** explains how AI, language models and a brain work, and which network stands in for which part of the brain.
+
 ## Watching it train
 
 `--watch` opens a window that follows the run as it happens. The trainer writes each event to `results/v2b_live.jsonl` and the window reads that file, so it can be closed and reopened (`python -m v2b.monitor`) without touching the run.
@@ -71,9 +73,9 @@ It shows:
 
 ## The dashboard
 
-![The BRAIN 3D tab in lines mode, naming a picture of a bridge](shots/brain_lines.png)
+![The BRAIN 3D tab in lines mode, seeing and hearing a train](shots/brain_lines.png)
 
-*Lines mode on a CIFAR-100 test picture. Dots are real units, as bright as they fired on this input; inside a region, lines are real weights.*
+*Lines mode on a picture and a sound of a train, both from the test sets. Dots are real units, as bright as they fired on this input; inside a region, lines are real weights.*
 
 | Inside the ventral stream | Surface mode |
 |---|---|
@@ -85,7 +87,7 @@ One window with nine tabs. **FOCUS** (or a click on the graph) picks the region 
 | Tab | What it shows |
 |---|---|
 | ROUTING | The graph, each arrow lit by what it carried on each of the 3 passes (replay them from the left). It includes the THALAMUS box around its relays, the Ventral and Dorsal stream boxes, the **arcuate** line from temporal to frontal, the RAG DATABASE under the hippocampus, its familiarity, and the amygdala's GO/HOLD verdict to motor. A cut connection is red |
-| BRAIN 3D | the same graph where it sits in a real brain: 15 lobes, streams, relays and deep parts, coloured by kind (cyan frozen, orange trained, green memory) and lit by this percept, with the 22 connections (and the three input fibres) as fibres and beads of light running the way each signal goes. Drag to turn, wheel to zoom, click to focus, double-click to open a region up. Buttons give left, right, front, back, top and a **cut-through**; **streams**, **labels**, **spin** and glass / clear / solid can be switched. Grey parts have no network in v2.B. The shape is fsaverage5, a real surface averaged from 40 people's MRI; the lobe borders on it are approximate. **lines** is a second mode: the brain as a wire mesh with each region's own network standing inside it. Every dot is a real unit, every line a real weight (amber +, blue −), and units light up by what they did on this input, in the order the signal reaches them. Click a region to fly into its network, click empty space to fly out. Up to 26 units per layer are drawn (half the most active, half spread evenly) and the strongest and busiest weights between them. It is a view: it changes nothing in the model. Needs `numba` |
+| BRAIN 3D | the same graph where it sits in a real brain: 15 lobes, streams, relays and deep parts, coloured by kind (cyan frozen, orange trained, green memory) and lit by this percept, with the 22 connections (and the three input fibres) as fibres. The light is the last percept replayed over 8 seconds: a region glows, on both hemispheres, when the signal reaches it along ROUTING's graph, on each of the 3 passes with that pass's own activity. A missing sense or a cut connection stays dark; load a picture and a sound together to light every lobe. The caption names the region and how long it really took. While the model is computing, lobes flash as each one really runs. Drag to turn, wheel to zoom, click to focus, double-click to open a region up. Buttons give left, right, front, back, top and a **cut-through**; **streams**, **labels**, **spin** and glass / clear / solid can be switched; **spin** makes a turn in 8 seconds. Grey parts have no network in v2.B. The shape is fsaverage5, a real surface averaged from 40 people's MRI; the lobe borders on it are approximate. **lines** is a second mode: the brain as a wire mesh with each region's own network standing inside it. Every dot is a real unit, nearly every line a real weight (amber +, blue −; a memory's line to its name is how strongly it was recalled), and units light up by what they did on this input. Click a region to fly into its network, click empty space to fly out. Up to 26 units per layer are drawn (half the most active, half spread evenly) and the strongest and busiest weights between them. It is a view: it changes nothing in the model. Needs `numba` |
 | NETWORKS | every region as columns of circles: each lobe block by block (occipital, ventral, parietal, temporal), and the hippocampus as entorhinal key → recalled → memory vote → CA1 comparator → memory share |
 | ACTIVITY | per-block activation maps, attention maps, and which neurons fired in every block. For the hippocampus: the recalled memories, the comparator's inputs and the memory share it set |
 | WEIGHTS | every weight tensor, as a heatmap, histogram and statistics. **x live input** shows which connections carried signal; **zero it** / **restore** edit weights live |
@@ -253,6 +255,7 @@ With no thalamic drive (for example, the ears' gate forced shut), it says HOLD i
 | `verify_v2b.py` | the checks |
 | `dashboard.py`, `drawing.py`, `guide.py` | the console |
 | `lessons.py`, `LEARN.md` | the teaching material |
+| `BRAIN.md` | how AI, language models and a brain work, and what v2.B borrows |
 
 Outside `v2b/`:
 - `checkpoints/v2b.pt`: the trained parts of the deployed model (round 9), 13 MB.

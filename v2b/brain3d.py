@@ -16,6 +16,18 @@ same brain as a wire mesh with every live region's own network standing open
 inside it: units of that network, the real weights between them, and light
 where they fired (circuits.py picks them; nothing there is made up).
 
+THE LIGHT IS THE LAST PERCEPT, REPLAYED. A region lights when the signal
+reaches it along the wiring ROUTING draws, as brightly as its units fired, and
+on each of frontal's three passes with THAT pass's activity. A sense that was
+missing, or a cut connection, stays dark. Two things are not the computer's own
+timing, and the tab says so: it is slowed (a percept is under a second), and the
+sensory lobes light together after their relays. The program runs the lobes one
+after another and scales their output by the relays' gains afterwards. While
+the model is computing, the lobes flash at the moment each one really runs.
+
+BOTH HALVES show the same networks: v2.B has one of each, and a brain has two
+hemispheres.
+
 WHAT IS NOT IN v2.B IS GREY. The postcentral gyrus, cingulate, insula,
 callosum, cerebellum and brainstem are there because a brain without them reads
 wrong, but no network runs in them, so they are never coloured or lit.
@@ -82,12 +94,48 @@ FLOW = {
     "LGN": (0.4, -0.9, 0.1), "MGN": (0.9, -0.2, 0.2), "thalamus": (0.0, -1.0, -0.1),
     "hippocampus": (0.0, -0.84, 0.54), "amygdala": (0.0, 0.5, 0.85),
 }
-#  When in the cycle each region lights up (0..1), as the signal reaches it; a
-#  region's own layers follow each other over SWEEP of the cycle.
-REACHED = {"LGN": 0.00, "pulvinar": 0.00, "MGN": 0.00, "occipital": 0.10, "parietal": 0.10, "temporal": 0.10,
-           "ventral": 0.27, "dorsal": 0.33, "STS": 0.40, "POT": 0.47, "frontal": 0.57, "thalamus": 0.67,
-           "hippocampus": 0.67, "amygdala": 0.82}
-SWEEP, CYCLE_S = 0.20, 5.0
+#  The replay, in seconds: when the signal reaches each region. The first group
+#  runs once; the second on every one of frontal's passes, PASS_S apart; then
+#  memory, value and the answer. A region's own layers follow each other over
+#  SWEEP, and light crosses a connection in TRAVEL.
+CYCLE_S, SWEEP, TRAVEL = C.UI_FLOW_S, 0.55, 0.50
+ONCE = {"LGN": 0.0, "pulvinar": 0.0, "MGN": 0.0, "occipital": 0.45, "parietal": 0.45, "temporal": 0.45,
+        "ventral": 1.00, "hippocampus": 5.75, "amygdala": 6.55, "motor": 7.10}
+IN_PASS = {"thalamus": 0.0, "dorsal": 0.35, "STS": 0.35, "POT": 0.70, "frontal": 1.05}
+PASS_AT, PASS_S = 1.45, 1.40
+
+
+def moments(region: str) -> tuple:
+    """The seconds of the replay at which the signal reaches a region."""
+    if region in ONCE:
+        return (ONCE[region],)
+    return tuple(PASS_AT + IN_PASS[region] + k * PASS_S for k in range(C.FRONTAL_PASSES))
+
+
+def pass_at(clock: float) -> int:
+    """Which of frontal's passes the replay is in."""
+    return int(np.clip((clock - PASS_AT) // PASS_S, 0, C.FRONTAL_PASSES - 1))
+
+
+def arrivals(name: str) -> tuple:
+    """When light lands at the far end of a connection "a->b": each time b runs
+    after a has. Feedback from memory comes after b's last run, so it lands
+    once, TRAVEL after its source."""
+    a, b = name.split("->")
+    left = (-TRAVEL,) if a == "input" else moments(a)
+    return (tuple(t for t in moments(b) if any(s < t - 0.1 for s in left))
+            or (left[-1] + SWEEP + TRAVEL,))
+
+
+def beat(clock: float) -> np.ndarray:
+    """How brightly each region glows at this moment of the replay, 0..1."""
+    out = np.zeros(len(REGIONS), np.float32)
+    for region in (*ONCE, *IN_PASS):
+        since = min((clock - t) % CYCLE_S for t in moments(region))
+        out[ID[region]] = min(since / 0.10, 1.0) * np.exp(-max(since - SWEEP, 0.0) / 0.45)
+    return out
+
+
 #  The relays are 7 mm across, a dot on the screen: their networks are drawn
 #  this much larger than they are.
 SPREAD = {"LGN": 2.3, "MGN": 2.3, "pulvinar": 1.5, "thalamus": 1.25, "amygdala": 1.6}
@@ -514,6 +562,26 @@ def _expose(image, glow):
 
 
 @compiled
+def _expose_sum(image, a, b, c, d):
+    for v in range(image.shape[0]):
+        for u in range(image.shape[1]):
+            for k in range(3):
+                a[v, u, k] += b[v, u, k] + c[v, u, k] + d[v, u, k]
+    _expose(image, a)
+
+
+@compiled
+def _pulse(out, image, ids, level, tint):
+    """Each region's pixels brighter by its level, with a haze of its colour."""
+    for v in range(image.shape[0]):
+        for u in range(image.shape[1]):
+            i = ids[v, u]
+            a = level[i]
+            for c in range(3):
+                out[v, u, c] = image[v, u, c] * (1.0 + 0.85 * a) + 0.10 * a * tint[i, c]
+
+
+@compiled
 def _trace(cover, hot, x, y, line, bead, size, reach):
     """Soft dots along the streams, the strongest kept at each pixel."""
     h, w = cover.shape
@@ -581,7 +649,8 @@ class Net:
     #  Weights drawn between two layers: the strongest and busiest of them.
     LINES, LINES_OPEN = 60, 320
 
-    def __init__(self, model: Model, circuits: dict, side: int, kinds: dict, opened: str = ""):
+    def __init__(self, model: Model, circuits: dict, side: int, kinds: dict, opened: str = "",
+                 frame: int = C.FRONTAL_PASSES - 1):
         at, tint, lit, when, region, layer = [], [], [], [], [], []
         a, b, size, carried, sign, starts = [], [], [], [], [], {}
         count = 0
@@ -593,7 +662,8 @@ class Net:
                 starts[name, i] = count
                 self.sheets[name, i] = (count, count + len(spots))
                 at.append(spots), lit.append(x.lit), tint.append(np.tile(colour, (len(spots), 1)))
-                when.append(np.full(len(spots), REACHED[name] + SWEEP * i / max(len(c.layers) - 1, 1)))
+                reached = moments(name)[frame if name in IN_PASS else 0]
+                when.append(np.full(len(spots), reached + SWEEP * i / max(len(c.layers) - 1, 1)))
                 region.append(np.full(len(spots), ID[name])), layer.append(np.full(len(spots), i))
                 count += len(spots)
             for link in c.links:
@@ -613,6 +683,14 @@ class Net:
         self.line_tint = np.where(np.concatenate(sign)[:, None], np.array(_rgb(C.UI_ACCENT)),
                                   np.array(_rgb(C.UI_NEG))).astype(np.float32) / 255.0
         self.live = bool(self.lit.any())
+        #  Units that also ran one pass earlier: their afterglow is that run's.
+        self.again = np.isin(self.region, [ID[n] for n in IN_PASS]) & (frame > 0)
+
+    def since(self, clock: float) -> np.ndarray:
+        """Seconds since the signal last reached each unit; never negative (light
+        fades as exp(-since): one negative second drew discs 900,000 px wide)."""
+        ago = clock - self.when
+        return np.where(self.again & (ago < 0) & (ago >= -PASS_S), ago + PASS_S, ago % CYCLE_S)
 
 
 WORKERS = min(12, os.cpu_count() or 1)
@@ -628,6 +706,19 @@ class View:
         self.bg = np.array(_rgb(C.UI_BG), np.float32)
         self.grey = np.array(_rgb(C.UI_DIM), np.float32)
         self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="brain3d")
+        self.kept: dict = {}
+
+    def _sheet(self, name, *shape, clear=True) -> np.ndarray:
+        """A float picture to draw on, the same memory every frame. Asking for
+        a new one cost ~6 ms each (Windows hands out its pages one by one),
+        half of a frame in lines mode. So what pulse(), neurons() and over()
+        return is good until their next call."""
+        sheet = self.kept.get(name)
+        if sheet is None or sheet.shape != shape:
+            sheet = self.kept[name] = np.empty(shape, np.float32)
+        if clear:
+            sheet[:] = 0.0
+        return sheet
 
     def _bands(self, function, h, before, after):
         """function(*before, first row, last row, *after) over the picture's rows."""
@@ -635,6 +726,10 @@ class View:
         for job in [self.pool.submit(function, *before, int(a), int(b), *after)
                     for a, b in zip(edges[:-1], edges[1:]) if b > a]:
             job.result()
+
+    def _rows(self, function, h, *arrays):
+        """function(rows of each array), on threads: work that is per pixel."""
+        self._bands(lambda a, b: function(*(x[a:b] for x in arrays)), h, (), ())
 
     #  Pixels kept free at each side for the labels.
     margin = 0
@@ -711,7 +806,7 @@ class View:
         seen = (front > 0.0) & (far[:, 1] > depth[v, u] - 0.035)
         deep = np.isin(region, [ID[n] for n in DEEP])
         level = np.array([live.get(n, 0.0) for n in REGIONS], np.float32)[region]
-        strength = np.where(seen, 0.17 + 0.27 * level, 0.028 + 0.035 * level)
+        strength = np.where(seen, 0.17 + 0.27 * level, 0.045 + 0.055 * level)
         strength = np.where(region == 0, np.where(seen, 0.13, 0.03), strength)
         strength = np.where(deep, 0.10 + 0.16 * level, strength) * np.where(border & seen, 1.5, 1.0)
         strength *= np.clip(0.85 + 0.45 * far[:, 1], 0.35, 1.2) * (side != (cut if cut else 9))
@@ -724,14 +819,20 @@ class View:
             strength = np.where(deep & (side == -near), strength * 0.15, strength)
         tint = np.stack([(0.25 * self.grey + 0.75 * np.array(_rgb(C.UI_MID))) if n == "none" else tint_of(n, kinds)
                          for n in REGIONS]).astype(np.float32)[region] / 255.0
-        glow = np.zeros((h, w, 3), np.float32)
-        keep = strength > 0.004
-        s = strength[keep].astype(np.float32)
-        for i, j in ((0, 1), (1, 2)):
-            _threads(glow, *(a[keep, k].astype(np.float32) for k in (i, j) for a in (x, y)), s, s, tint[keep])
+        keep = np.flatnonzero(strength > 0.004)
+        s, tint = strength[keep].astype(np.float32), tint[keep]
+        x, y = x[keep].astype(np.float32), y[keep].astype(np.float32)
+
+        def part(k, n):
+            #  Light only adds up, so threads can each draw a share of the mesh.
+            glow = self._sheet(("mesh", k), h, w, 3)
+            for i, j in ((0, 1), (1, 2)):
+                _threads(glow, x[k::n, i], y[k::n, i], x[k::n, j], y[k::n, j], s[k::n], s[k::n], tint[k::n])
+            return glow
+        glows = [job.result() for job in [self.pool.submit(part, k, 4) for k in range(4)]]
         image = np.empty((h, w, 3), np.float32)
         image[:] = self.bg
-        _expose(image, glow)
+        self._rows(_expose_sum, h, image, *glows)
         ids = np.repeat(np.repeat(np.maximum(ids, 1) - 1, 2, 0), 2, 1)[:h, :w].copy()
         return image, ids
 
@@ -747,58 +848,72 @@ class View:
         #  camera() looks a little below its target; take that back out here.
         return (middle + np.array((0.0, 0.0, 0.09))).astype(np.float32), float(np.clip(0.86 * fit / whole, 1.0, 14.0))
 
-    def sides(self, R, cut) -> list:
-        """[(side, how much of it to show)]: seen from above, both; from a side,
-        only the near one."""
+    def sides(self, R, cut, near=False) -> list:
+        """[(side, how much of it to show)]: both halves, the far one fainter.
+        Drawing only the near one read as half a brain. near: that one alone,
+        for a region we are inside of, where the other would sit behind it."""
         if cut:
             return [(-cut, 1.0)]
-        lean = float(np.clip(0.5 + 1.8 * R[2, 0], 0.0, 1.0))
-        return [(side, much) for side, much in ((1, lean), (-1, 1 - lean)) if much >= 0.03]
+        if near:
+            return [(1 if R[2, 0] >= 0 else -1, 1.0)]
+        return [(side, float(1.0 + 0.55 * min(side * R[2, 0], 0.0))) for side in (1, -1)]
+
+    def pulse(self, image, ids, level, kinds) -> np.ndarray:
+        """The image with every region as much brighter as `level` (one number a
+        region) says: a whole lobe glowing as the signal reaches it."""
+        tint = np.stack([tint_of(n, kinds or {}) for n in REGIONS]).astype(np.float32)
+        out = self._sheet("pulse", *image.shape, clear=False)
+        self._rows(lambda o, i, r: _pulse(o, i, r, level.astype(np.float32), tint), len(image), out, image, ids)
+        return out
 
     def neurons(self, image, nets, yaw, pitch, zoom=1.0, cut=0, clock=0.0, opened=""):
-        """The image with the networks standing in it. nets: side -> Net. Light
-        runs from layer to layer as the signal would; how far a unit lights up
-        is what it did on this percept."""
+        """The image with the networks standing in it. nets: side -> Net, of the
+        pass `clock` (seconds into the replay) is in. Light runs from layer to
+        layer as the signal does; how far a unit lights up is what it did on
+        this percept."""
         h, w = image.shape[:2]
         R, scale, centre = self.camera(w, h, yaw, pitch, zoom)
-        now = clock / CYCLE_S
-        glow = np.zeros((h, w, 3), np.float32)
         pale = np.array(_rgb(C.UI_FG), np.float32) / 255.0
-        for side, much in self.sides(R, cut):
-            net = nets[side]
+
+        def half(side, much):
+            glow, net = self._sheet(("units", side), h, w, 3), nets[side]
             q = net.at @ R.T
             x, y = (centre[0] + scale * q[:, 0]).astype(np.float32), (centre[1] - scale * q[:, 1]).astype(np.float32)
             here = np.full(len(REGIONS), 0.16 if opened else 1.0, np.float32)
             if opened:
                 here[ID[opened]] = 1.0
             here = here[net.region] * much * np.clip(0.95 + 0.5 * q[:, 2], 0.5, 1.2)
-            since = (now - net.when) % 1.0
-            flash = np.exp(-since / 0.055)
+            since = net.since(clock)
+            flash, after = np.exp(-since / 0.28), np.exp(-since / 1.3)
             a, b = net.a, net.b
-            still = 0.035 + 0.075 * net.size + 0.16 * net.carried
-            passing = 0.55 * net.carried * flash[a]
-            strength = ((still + passing) * here[a]).astype(np.float32)
+            still = 0.035 + 0.070 * net.size + net.carried * (0.08 + 0.24 * after[a])
+            strength = ((still + 0.60 * net.carried * flash[a]) * here[a]).astype(np.float32)
             _threads(glow, x[a], y[a], x[b], y[b], strength, strength, net.line_tint)
             #  A bead on every busy weight, between its two layers' moments.
-            span = np.maximum((net.when[b] - net.when[a]) % 1.0, 1e-3)
-            along = (since[a] / span)
+            along = since[a] / np.maximum(net.when[b] - net.when[a], 1e-3)
             run = (along < 1.0) & (net.carried > 0.12)
             if run.any():
                 i, j, t = a[run], b[run], along[run].astype(np.float32)
                 t0 = np.maximum(t - 0.22, 0.0)
-                bead = (1.5 * net.carried[run] * here[i]).astype(np.float32)
+                bead = (1.7 * net.carried[run] * here[i]).astype(np.float32)
                 _threads(glow, x[i] + t0 * (x[j] - x[i]), y[i] + t0 * (y[j] - y[i]), x[i] + t * (x[j] - x[i]),
                          y[i] + t * (y[j] - y[i]), 0 * bead, bead, 0.5 * net.line_tint[run] + 0.5 * pale)
             lit = net.lit
-            radius = np.clip(0.0050 * scale, 1.5, 6.5) * (0.62 + 0.55 * lit) * np.clip(1 + 0.5 * q[:, 2], 0.7, 1.4)
-            white = (0.75 * lit * flash + 0.30 * lit)[:, None]
+            radius = (np.clip(0.0050 * scale, 1.5, 6.5) * (0.62 + lit * (0.25 + 0.55 * flash))
+                      * np.clip(1 + 0.5 * q[:, 2], 0.7, 1.4))
+            white = (lit * (0.10 + 0.20 * after + 0.70 * flash))[:, None]
             _cells(glow, x, y, radius.astype(np.float32),
-                   ((0.20 + 0.85 * lit + 0.9 * lit * flash) * here).astype(np.float32),
-                   (lit * (0.10 + 0.75 * flash) * here).astype(np.float32),
+                   ((0.18 + lit * (0.30 + 0.45 * after + 1.0 * flash)) * here).astype(np.float32),
+                   (lit * (0.05 + 0.12 * after + 0.85 * flash) * here).astype(np.float32),
                    (net.tint * (1 - white) + pale * white).astype(np.float32))
+            return glow
+        glows = [job.result() for job in [self.pool.submit(half, *s) for s in self.sides(R, cut, bool(opened))]]
         self.placed_at(nets, w, h, yaw, pitch, zoom, cut)
-        out = image.copy()
-        _expose(out, glow)
+        if len(glows) == 2:
+            glows[0] += glows[1]
+        out = self._sheet("neurons", h, w, 3, clear=False)
+        out[:] = image
+        self._rows(_expose, h, out, glows[0])
         return out
 
     #  Where the units of the last network drawn are: (x, y, Net, side).
@@ -807,7 +922,7 @@ class View:
     def placed_at(self, nets, w, h, yaw, pitch, zoom=1.0, cut=0) -> tuple:
         """Where every unit lands on the picture, on the side nearest to us."""
         R, scale, centre = self.camera(w, h, yaw, pitch, zoom)
-        side = max(self.sides(R, cut), key=lambda s: s[1])[0]
+        side = self.sides(R, cut, near=True)[0][0]
         q = nets[side].at @ R.T
         self.placed = (centre[0] + scale * q[:, 0], centre[1] - scale * q[:, 1], nets[side], side)
         return self.placed
@@ -849,36 +964,47 @@ class View:
         return centre[0] + q[0] * scale, centre[1] - q[1] * scale, float(q[2])
 
     def over(self, image, streams, yaw, pitch, zoom=1.0, cut=0, clock=0.0, leaders=()) -> np.ndarray:
-        """The image with each connection drawn on it as a line of light, beads
-        running the way the signal goes. streams: name -> (level 0..1, colour,
-        is it cut). leaders: (points, colour, strength) of the label lines."""
+        """The image with each connection drawn on it as a line, and light crossing
+        it when its source has run and its target is about to (clock: seconds
+        into the replay). streams: name -> (level 0..1, colour, is it cut).
+        leaders: (points, colour, strength) of the label lines."""
         h, w = image.shape[:2]
         R, scale, centre = self.camera(w, h, yaw, pitch, zoom)
         by_colour: dict = {}
         for side, weight in self.sides(R, cut):
-            for number, (name, (level, colour, severed)) in enumerate(streams.items()):
+            for name, (level, colour, severed) in streams.items():
                 if name not in self.model.curves:
                     continue
                 q = (self.model.curves[name] * np.array((side, 1, 1), np.float32)) @ R.T
                 t = np.linspace(0, 1, len(q))
-                line = np.full(len(q), 0.18 + 0.55 * level)
+                line = np.full(len(q), 0.16 + 0.26 * level)
                 bead = np.zeros(len(q))
                 if severed:
                     line = np.where((t * 26).astype(int) % 2 == 0, 0.75, 0.0)
                 elif level > 0:
-                    away = (t - clock * 0.42 - number * 0.37) % 0.5
-                    bead = level * np.exp(-((away - 0.25) / 0.022) ** 2)
+                    for lands in arrivals(name):
+                        head = 1.25 * ((clock - lands + TRAVEL) % CYCLE_S) / TRAVEL
+                        if head < 2.6:       # crossed at 1.25; the rest is its tail leaving
+                            behind = head - t
+                            bead = np.maximum(bead, level * np.where(behind < 0, np.exp(-(behind / 0.03) ** 2),
+                                                                     np.exp(-behind / 0.22)))
                 dim = weight * np.clip(0.82 + 0.35 * q[:, 2], 0.5, 1.0)
                 by_colour.setdefault(colour, []).append(np.stack(
                     [centre[0] + q[:, 0] * scale, centre[1] - q[:, 1] * scale, line * dim, bead * dim], 1))
-        out = image.copy()
+        out = self._sheet("over", h, w, 3, clear=False)
+        out[:] = image
         size = max(0.9, scale / 400)
         reach = int(np.ceil(2.6 * size))
-        for colour, curves in by_colour.items():
+
+        def trace(colour, curves):
             x, y, line, bead = np.concatenate(curves).T
-            cover, hot = np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)
+            cover, hot = self._sheet(("cover", colour), h, w), self._sheet(("hot", colour), h, w)
             _trace(cover, hot, x, y, line, bead, size, reach)
-            _lay(out, cover, hot, np.array(_rgb(colour), np.float32), np.array(_rgb(C.UI_FG), np.float32))
+            return cover, hot
+        for colour, job in [(c, self.pool.submit(trace, c, curves)) for c, curves in by_colour.items()]:
+            cover, hot = job.result()
+            rgb, pale = np.array(_rgb(colour), np.float32), np.array(_rgb(C.UI_FG), np.float32)
+            self._rows(lambda o, c, b: _lay(o, c, b, rgb, pale), h, out, cover, hot)
         for corners, colour, strength in leaders:
             rgb = np.array(_rgb(colour), np.float32)
             for (x0, y0), (x1, y1) in zip(corners[:-1], corners[1:]):
@@ -915,12 +1041,15 @@ class Tab:
         self.console = console
         self.view = None
         self.failed = ""
-        self.yaw, self.pitch, self.zoom, self.cut = -66.0, 14.0, 1.0, 0
+        self.yaw, self.pitch, self.zoom, self.cut = -52.0, 24.0, 1.0, 0
         self.goal = None                     # (yaw, pitch) the camera is easing to
         self.mode = "surface"
         self.opened = ""                     # lines: the region we are inside of
         self.aim = None                      # (target, zoom) the camera is easing to
-        self.nets: dict = {}                 # side -> Net, for net_key
+        self.nets: dict = {}                 # side -> Net on the final pass, for net_key
+        self.passes: list = []               # the same for each of frontal's passes
+        self.turned = None                   # when the spin last moved (monotonic)
+        self.clock = None                    # a fixed moment of the replay (screenshots)
         self.net_key = None
         self.glass = 0
         self.show = {"streams": True, "labels": True, "spin": False}
@@ -950,8 +1079,9 @@ class Tab:
                 view = View(Model())
                 view.base(64, 48, 0, 0)
                 small, _ = view.lines(64, 48, 0, 0)
+                small = view.pulse(small, np.zeros((48, 64), np.uint8), beat(0.0), {})
                 small = view.over(small,
-                                  {"LGN->occipital": (1, C.UI_COOL, False)}, 0, 0,
+                                  {"LGN->occipital": (1, C.UI_COOL, False)}, 0, 0, clock=0.3,
                                   leaders=[(((5, 5), (30, 20)), C.UI_MID, 0.5)])
                 _bytes(small, np.empty(small.shape, np.uint8))      # compiled now, not on the first drag
                 self.view = view
@@ -989,25 +1119,74 @@ class Tab:
         return out
 
     def _circuits(self):
-        """{region: Circuit} on this pass; the same networks at rest before the
+        """{region: Circuit} for each pass; the same networks at rest before the
         first percept; None while the model is still loading."""
         c = self.console
-        shown = getattr(c.thought, "circuits", None) or getattr(c.engine, "resting", None)
-        return shown[c.frame] if shown else None
+        return getattr(c.thought, "circuits", None) or getattr(c.engine, "resting", None)
 
     def _build_nets(self, kinds) -> None:
         circuits = self._circuits()
         key = (id(circuits), self.opened)
         if key != self.net_key:
             self.net_key = key
-            self.nets = ({} if circuits is None else
-                         {side: Net(self.view.model, circuits, side, kinds, self.opened) for side in (1, -1)})
+            self.passes = [] if circuits is None else [
+                {side: Net(self.view.model, shown, side, kinds, self.opened, frame) for side in (1, -1)}
+                for frame, shown in enumerate(circuits)]
+            self.nets = self.passes[-1] if self.passes else {}
+
+    # -- the replay ------------------------------------------------------------
+    def _now(self) -> float:
+        """Seconds into the replay. It starts when a percept arrives. Inside a
+        region, its own moment over and over, at half speed."""
+        import time
+        if self.clock is not None:
+            return self.clock
+        clock = time.monotonic() - self.console._rag_since
+        if self.opened:
+            return moments(self.opened)[-1] + 0.5 * (clock % 2.6)
+        return clock % CYCLE_S
+
+    def _computing(self) -> dict:
+        """region -> how lately the model ran it (1 = this instant), while a
+        percept is being computed: this is live, not the replay."""
+        import time
+        c = self.console
+        if c.engine is None or c.status != "thinking...":
+            return {}
+        now = time.monotonic()
+        return {r: float(np.exp(-(now - t) / 0.18)) for r, t in list(c.engine.now.items()) if now - t < 0.7}
+
+    def _caption(self) -> str:
+        """What the light is doing, and how long that really took."""
+        c = self.console
+        live = self._computing()
+        if live:
+            return "computing now: %s" % max(live, key=live.get)
+        if c.thought is None or c.status == "thinking...":
+            return ""
+        clock, lit = self._now(), self._live()
+        reached = [(t, r) for r in (*ONCE, *IN_PASS) if lit.get(r, 0) > 0 for t in moments(r) if t <= clock]
+        if not reached:
+            return ""
+        latest = max(t for t, _ in reached)
+        runs, words = getattr(c.thought, "runs", None) or {}, []
+        for t, region in reached:
+            if t == latest:
+                #  The last runs are the ones that answered (a familiar answer is read twice).
+                rows = [r for r in runs.get(region, []) if r[1] is not None][-len(moments(region)):]
+                k = moments(region).index(t)
+                words.append(region + (" %.1f ms" % (rows[k][1] - rows[k][0]) if k < len(rows) else ""))
+        where = "pass %d of %d, " % (pass_at(clock) + 1, C.FRONTAL_PASSES) if any(
+            r in IN_PASS for t, r in reached if t == latest) else ""
+        return "replay, slowed %.0fx:  %s%s" % (1000 * CYCLE_S / max(c.thought.elapsed_ms, 1.0), where,
+                                                ", ".join(words))
 
     def open(self, name: str) -> None:
         """Lines: fly in to a region's network, or back out ("")."""
         if self.mode != "lines" or self.view is None:
             return
         self.opened = name if name in FLOW and self.nets else ""
+        #  What opens is the final pass; the replay's own pass is the outside view's.
         self.show["spin"] = self.show["spin"] and not self.opened
         if not self.opened:
             self.aim = (np.zeros(3, np.float32), 1.0)
@@ -1028,7 +1207,7 @@ class Tab:
             self._loop()
             return
         self.view.margin = COLUMN + 4 if self.show["labels"] or self.opened else 20
-        kinds = {n: c.kind_colour(n) for n in LABELLED}
+        kinds = self.kinds = {n: c.kind_colour(n) for n in LABELLED}
         live = self._live()
         self.size = (w, h)
         lines = self.mode == "lines"
@@ -1067,6 +1246,9 @@ class Tab:
             canvas.create_text(x, TOP + y + 8, anchor=anchor, font=C.UI_FONT_TINY,
                                fill=C.UI_DIM if dim else C.UI_MID, text=note)
             self.hits.append(((box[0], box[1], box[2], box[3] + 14), ("region", name, dim)))
+        #  Under the brain: beside the buttons, three lobes' times ran into them.
+        self.said = canvas.create_text(width / 2, height - BOTTOM - 8, fill=C.UI_COOL, font=C.UI_FONT_TINY,
+                                       text=self._caption())
         if self.streams and c.thought is not None:
             for name, sense in (("eye", "LGN"), ("ear", "MGN")):
                 if c.thought.gains[c.frame][sense] > 0:
@@ -1076,23 +1258,35 @@ class Tab:
         self._buttons(width)
         self._loop()
 
+    said = None                              # the caption's canvas item
+
     def _picture(self):
         from PIL import Image
-        import time
-        clock, image = time.monotonic() % 1000, self.base
+        clock, image, live = self._now(), self.base, self._computing()
+        level = beat(clock)
+        lit = self._live()
+        if live:
+            level = np.array([live.get(n, 0.0) for n in REGIONS], np.float32)
+        elif not lit or self.console.status == "thinking...":
+            level[:] = 0.0
+        else:
+            level *= np.array([lit.get(n, 0.0) for n in REGIONS], np.float32)
+        if level.any() and not self.opened:
+            image = self.view.pulse(image, self.ids, level, self.kinds)
         if self.mode == "lines" and self.nets:
-            image = self.view.neurons(image, self.nets, self.yaw, self.pitch, self.zoom, self.cut, clock, self.opened)
+            nets = self.nets if self.opened else self.passes[pass_at(clock)]
+            image = self.view.neurons(image, nets, self.yaw, self.pitch, self.zoom, self.cut, clock, self.opened)
         image = self.view.over(image, self.streams, self.yaw, self.pitch, self.zoom, self.cut,
                                clock=clock, leaders=self.leaders)
         out = np.empty(image.shape, np.uint8)
-        _bytes(image, out)
+        self.view._rows(_bytes, len(out), image, out)
         return Image.fromarray(out)
 
     def _inside(self, w, h, kinds) -> None:
         """The opened region: a number over each layer, what each one is down the
         left, and the names of units that have one."""
         c, canvas, name = self.console, self.console.canvas, self.opened
-        circuit = self._circuits()[name]
+        circuit = self._circuits()[-1][name]
         x, y, net, side = self.view.placed
         line = c._line_px() + 2
         top = TOP + 14
@@ -1243,8 +1437,12 @@ class Tab:
                 else:
                     self.yaw, self.pitch = self.yaw + 0.22 * turn, self.pitch + 0.22 * rise
             elif self.show["spin"] and self.grab is None:
-                self.yaw += 0.7
+                #  By the clock, not by the frame: a slow frame turns further.
+                self.yaw += C.UI_SPIN_DEG_S * min(start - (self.turned or start), 0.25)
+                self.turned = start
                 turning = True
+            if not self.show["spin"] or self.grab is not None:
+                self.turned = None
             self.yaw = (self.yaw + 180) % 360 - 180
             if turning or self.moving or self.key is None:
                 self.moving = turning
@@ -1252,11 +1450,11 @@ class Tab:
                 wait = 33
             elif c.root.state() == "iconic":
                 wait = 500
-            elif any(level > 0.01 for level, _, _ in self.streams.values()) or (
-                    self.mode == "lines" and any(net.live for net in self.nets.values())):
+            elif c.thought is not None or self._computing():
                 photo = c._photos.get("brain")
                 if photo is not None and (photo.width(), photo.height()) == self.size:
                     photo.paste(self._picture())
+                    c.canvas.itemconfigure(self.said, text=self._caption())
             else:
                 wait = 150
         spent = int(1000 * (time.monotonic() - start))

@@ -1,5 +1,7 @@
 # Learning v2.B: weights, encoding, vectors, memory
 
+For the big picture first (AI, language models, the brain, and which network sits where), read [BRAIN.md](BRAIN.md).
+
 Every idea here has a lesson you can run. It also has a dashboard tab that shows the same thing live.
 
 ```

@@ -612,6 +612,11 @@ UI_FONT_LABEL = ("Consolas", 10, "bold")
 UI_FONT_DATA = ("Consolas", 9, "bold")
 UI_REFRESH_MS = 100
 UI_PASS_MS = 700
+#  BRAIN 3D. A percept takes 0.3 to 1 s and most regions a few ms of it, so the
+#  replay is slowed to this. The spin makes one turn in the same time (it was
+#  0.7 degrees a FRAME, half a minute a turn at the 15 frames/s lines mode gets).
+UI_FLOW_S = 8.0
+UI_SPIN_DEG_S = 45.0
 #  The RAG tab lights its 8 stages one after another, so the eye can follow
 #  the signal from POT to motor; 8 x 220 ms is about the frontal replay's length.
 UI_RAG_STAGE_MS = 220

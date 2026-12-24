@@ -494,11 +494,25 @@ cerebellum, brainstem) stay grey.
 It has two modes. "lines" stands each region's own network inside a wire brain
 (`circuits.py`): dots are real units, lines real weights, light what each unit did
 on this input. Hooks record it and change nothing; the self-test compares the
-answer with and without them. The wave through the layers is drawn over 5 s for the
-eye; it is the order signals arrive, not their real timing. Everything is drawn on
-the CPU: 63 ms a frame while dragged in lines, 39 ms in surface, about 15 pictures
-a second at rest (2026-12-24). It needs numba; without it the tab says so and the
-other eight work.
+answer with and without them.
+Until 2026-12-25 the light looped every 5 s on hand-set times, always showing
+the final pass, on the near hemisphere only ("half a brain", the user said). Now it
+is the last percept replayed over 8 s along ROUTING's graph: each region lights on
+both hemispheres when the signal reaches it, on each pass with that pass's own
+activity, and a silent sense stays dark. A picture and a sound together light all
+14 networks. `circuits.Probe` also times every region, so lobes flash live while the
+model computes and the caption gives real milliseconds. The replay is NOT execution
+order: the program runs the lobes one after another and applies the relays' gains
+afterwards, and the module's docstring says so.
+Drawing is on the CPU. Both hemispheres first took it to about 100 ms a frame, half
+of it Windows handing out fresh memory at ~6 ms a buffer; buffers are now reused:
+54 ms a frame dragged in lines, 39 ms in surface. Spin goes by the clock, 45 degrees
+a second (it was 0.7 a frame, about 10), at 19 frames a second in lines and 26 in
+surface. A negative "time since the signal" once drew discs 900,000 px wide and took
+7 s a frame inside a region; the self-test now checks for it. It needs numba;
+without it the tab says so and the other eight work.
+`v2b/BRAIN.md` explains AI, language models and the brain to a newcomer, and maps
+each network to its region.
 Fixed on the way: ROUTING drew the dorsal stream lit for a sound, while NETWORKS
 showed it silent.
 

@@ -110,6 +110,7 @@ class Engine:
         from v2b.brain import BrainV2B
         self.brain = BrainV2B(checkpoint=WHICH["checkpoint"], bank=WHICH["bank"])
         self.lock = threading.Lock()
+        self.now: dict = {}          # region -> when it last computed, as it happens
         self.watch = None            # (label, module) whose input/output to capture
         self.saved: dict = {}        # tensor name -> original values, while edited
         self._pictures: dict = {}    # stored source -> pixels, for recalled pictures
@@ -145,10 +146,11 @@ class Engine:
                         captured["output"] = output.detach().float()[0].reshape(-1, output.shape[-1]).mean(0).cpu().numpy()
                 handle = self.watch[1].register_forward_hook(hook)
             try:
-                with circuits.Probe(self.brain) as probe:
+                with circuits.Probe(self.brain, self.now) as probe:
                     thought = self.brain.perceive(image=image, audio=audio, video=video,
                                                   source=source)
                 thought.circuits = circuits.read(self.brain, thought, probe)
+                thought.runs = probe.runs
             finally:
                 if handle is not None:
                     handle.remove()
@@ -337,17 +339,31 @@ def selftest() -> int:
         print("  BRAIN 3D: %s triangles, %d regions in sight, %d fibres"
               % (f"{len(view.model.cortex.faces) + len(view.model.deep.faces):,}", len(drawn - {"none"}),
                  len(view.model.curves)))
-        for sense, t, silent in (("picture", thought, {"temporal", "MGN"}),
+        #  Both senses at once is the one percept that leaves no lobe dark.
+        thought_b = engine.think(image=Image.fromarray(images[42]), audio=waves[0], source="both")
+        for sense, t, silent in (("both", thought_b, set()),
+                                 ("picture", thought, {"temporal", "MGN"}),
                                  ("sound", thought_s, {"LGN", "pulvinar", "occipital", "ventral",
                                                        "parietal", "dorsal"})):
             shown = t.circuits[-1]
             dark = {name for name, c in shown.items() if not c.live}
             if dark != silent:
                 problems.append("lines, %s: silent %s, expected %s" % (sense, sorted(dark), sorted(silent)))
+            #  What the replay lights is what really ran (frontal has no module to time).
+            ran = {region for region, rows in t.runs.items() if rows and rows[-1][1] is not None}
+            if ran != set(shown) - silent - {"frontal"}:
+                problems.append("ran on %s: %s, expected %s" % (sense, sorted(ran), sorted(set(shown) - silent)))
+            for region in brain3d.IN_PASS:
+                if region in t.runs and len(t.runs[region]) % C.FRONTAL_PASSES:
+                    problems.append("%s ran %d times on %s" % (region, len(t.runs[region]), sense))
             nets = brain3d.Net(view.model, shown, 1, {n: C.UI_FG for n in brain3d.LABELLED})
             still, _ = view.lines(900, 600, -66, 14)
             view.neurons(still, {1: nets, -1: brain3d.Net(view.model, shown, -1,
                                                          {n: C.UI_FG for n in brain3d.LABELLED})}, -66, 14)
+        early = min(float(brain3d.Net(view.model, t.circuits[k], 1, {}, "", k).since(now).min())
+                    for k in range(C.FRONTAL_PASSES) for now in np.arange(0, brain3d.CYCLE_S, 0.25))
+        if early < 0:
+            problems.append("the replay lights units before the signal reaches them")
         print("    lines: %d networks, %d real units and %d of their weights drawn a side"
               % (len(shown), len(nets.at), len(nets.a)))
         #  The recorder must not change the answer it records.
@@ -1596,11 +1612,11 @@ class Console:
                 "   <- matches this input (sim %.2f)" % matching[e.id] if hit else ""),
                 C.UI_GOOD if hit else C.UI_MID, C.UI_FONT_TINY)
         y += 28 + 14 * (max(len(lines), 4) if ex > 12 else 4) + 6
-        self._label(12, y + 12, "RECALLED FOR THIS INPUT -- the %d nearest entries (green bar, %%: "
-                    "share of CA1's vote).  CA1 familiarity "
+        self._label(12, y + 12, "RECALLED FOR THIS INPUT -- the %d nearest (green bar, %%: "
+                    "share of CA1's vote).  Familiarity "
                     "%.2f: %s" % (len(t.recalled), t.familiarity,
                                   "seen things like this" if t.familiarity >= 0.5 else
-                                  "NOVEL -- nothing stored is really like this"))
+                                  "NOVEL -- nothing stored is like this"))
         size = int(min((width - 24) / 8 - 8, (height - y - 60) / 2 - 30))
         size = max(size, 40)
         pictures = getattr(t, "pictures", {})
@@ -1778,7 +1794,8 @@ class Console:
             self._label(20, cursor + 18, "bright corners in IT's map are attention sinks -- "
                         "tokens a vision transformer parks attention on; a known artifact, "
                         "not the object", C.UI_DIM, C.UI_FONT_TINY)
-        cursor += 30
+        #  Room for the sound's title: with both senses it sat on the note above.
+        cursor += 48 if t.retina is not None and t.wave is not None else 30
         if t.wave is not None:
             live = t.live.get("temporal")
             if live is not None and "spectrogram" in live.extra:
