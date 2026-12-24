@@ -14,8 +14,9 @@ image / sound / video (-> 8 frames + soundtrack)
   STS            sight (ventral) meets sound (temporal)                              trained
   POT            fuses dorsal + STS  <-- 3 passes -->  FRONTAL (SigLIP 2 text,       trained
                                                         1,629 names)
-  HIPPOCAMPUS    entorhinal keys -> RAG DATABASE (339,364) -> CA1 vote,              trained
-                 gated by FAMILIARITY; + episodes you taught it
+  HIPPOCAMPUS    entorhinal keys -> the store (339,364 keys) -> CA1 vote;          trained
+                 CA1's comparator sets memory's share of the answer;
+                 + episodes you taught it
   AMYGDALA       hears cortex AND the hippocampus -> GO / HOLD + confidence          trained
   MOTOR          GO: the answer.  HOLD: "not sure -- maybe X".
 ```
@@ -39,13 +40,13 @@ That's 1.23 billion frozen weights. v2.B trains 3.30 million of its own:
 
 v2.B trains on about 1,560 of these names: ~1,070 picture names (CIFAR-100, Tiny-ImageNet, and 782 ImageNet classes as real photos, plus art, cartoons, toys and pencil sketches of them) and ~490 sound names (ESC-50, AudioSet, FSD50K). It recognises the rest zero-shot.
 
-**Deployed: round 9** (2026-11-02). 281,155 training pictures, 58,209 training sounds, 8 epochs. Every round, and why each one was or was not deployed, is in `../STATE.md`.
+**Deployed: round 9's cortex with CA1's comparator** (2026-12-11; the cortex is from 2026-11-02). 281,155 training pictures, 58,209 training sounds, 8 epochs. Every round, and why each one was or was not deployed, is in `../STATE.md`.
 
 ## Commands
 
 ```
-python -m v2b.dashboard                  # the console
-python -m v2b.verify_v2b                 # 42 checks
+python -m v2b.dashboard                  # the console (--model TAG: a tagged candidate)
+python -m v2b.verify_v2b                 # 43 checks
 python -m v2b.diagnose                   # what it gets wrong on every test, and why
 python -m v2b.train --watch              # encode (cached; hours the first time) + train (~2.5 h), in a live window
 python -m v2b.train --refit              # keep the trained cortex; redo memory, expertise, amygdala (~20 min)
@@ -54,7 +55,7 @@ python -m v2b.train --cut "temporal->frontal"   # retrain WITHOUT a part, to mea
 python -m v2b.lessons 1..7               # learn it by poking it -- see LEARN.md
 ```
 
-It needs `pyarrow` for Tiny-ImageNet, ImageNet, AudioSet, FSD50K and Imagenette (`pip install pyarrow`). The ImageNet photos are fetched once with `python -c "from v2b import data; data.fetch_imagenet()"`.
+It needs `pyarrow` for Tiny-ImageNet, ImageNet, AudioSet, FSD50K and Imagenette (`pip install pyarrow`), and `numba` for the dashboard's BRAIN 3D tab (`pip install numba`). That tab's brain surface is built once with `python -m v2b.brain_surface` (needs `scipy`; downloads 11.5 MB). The ImageNet photos are fetched once with `python -c "from v2b import data; data.fetch_imagenet()"`.
 
 ## Watching it train
 
@@ -70,32 +71,44 @@ It shows:
 
 ## The dashboard
 
-One window with seven tabs. **FOCUS** (or a click on the graph) picks the region the other tabs look at. **Double-click** a region on the graph to open it up: its ACTIVITY (blocks, attention, which neurons fired), or MEMORY for the hippocampus and amygdala.
+![The BRAIN 3D tab in lines mode, naming a picture of a bridge](shots/brain_lines.png)
+
+*Lines mode on a CIFAR-100 test picture. Dots are real units, as bright as they fired on this input; inside a region, lines are real weights.*
+
+| Inside the ventral stream | Surface mode |
+|---|---|
+| ![Seven layers of the ventral stream](shots/brain_inside_ventral.png) | ![The same percept on the surface](shots/brain_surface.png) |
+
+
+One window with nine tabs. **FOCUS** (or a click on the graph) picks the region the other tabs look at. **Double-click** a region on the graph to open it up: its ACTIVITY (blocks, attention, which neurons fired), or RAG for the hippocampus and amygdala. The panel on the right is always there: **SYSTEM** (CPU, RAM, GPU memory, memories stored), the **ANSWER** and the amygdala's GO / HOLD, **cortex / memory / final** with CA1's memory share and familiarity, and the thalamic gains. Under it all, **OUTPUT**: what motor said, and GOOD / BAD / "no, it's a:" to tell it whether it was right.
 
 | Tab | What it shows |
 |---|---|
-| ROUTING | The graph, each arrow lit by what it carried on each of the 3 passes. It includes the THALAMUS box around its relays, the Ventral and Dorsal stream boxes, the **arcuate** line from temporal to frontal, the RAG DATABASE under the hippocampus, its familiarity, and the amygdala's GO/HOLD verdict to motor |
-| NETWORKS | every region as columns of circles |
-| ACTIVITY | per-block activation maps, attention maps, and which neurons fired in every block |
+| ROUTING | The graph, each arrow lit by what it carried on each of the 3 passes (replay them from the left). It includes the THALAMUS box around its relays, the Ventral and Dorsal stream boxes, the **arcuate** line from temporal to frontal, the RAG DATABASE under the hippocampus, its familiarity, and the amygdala's GO/HOLD verdict to motor. A cut connection is red |
+| BRAIN 3D | the same graph where it sits in a real brain: 15 lobes, streams, relays and deep parts, coloured by kind (cyan frozen, orange trained, green memory) and lit by this percept, with the 22 connections (and the three input fibres) as fibres and beads of light running the way each signal goes. Drag to turn, wheel to zoom, click to focus, double-click to open a region up. Buttons give left, right, front, back, top and a **cut-through**; **streams**, **labels**, **spin** and glass / clear / solid can be switched. Grey parts have no network in v2.B. The shape is fsaverage5, a real surface averaged from 40 people's MRI; the lobe borders on it are approximate. **lines** is a second mode: the brain as a wire mesh with each region's own network standing inside it. Every dot is a real unit, every line a real weight (amber +, blue −), and units light up by what they did on this input, in the order the signal reaches them. Click a region to fly into its network, click empty space to fly out. Up to 26 units per layer are drawn (half the most active, half spread evenly) and the strongest and busiest weights between them. It is a view: it changes nothing in the model. Needs `numba` |
+| NETWORKS | every region as columns of circles: each lobe block by block (occipital, ventral, parietal, temporal), and the hippocampus as entorhinal key → recalled → memory vote → CA1 comparator → memory share |
+| ACTIVITY | per-block activation maps, attention maps, and which neurons fired in every block. For the hippocampus: the recalled memories, the comparator's inputs and the memory share it set |
 | WEIGHTS | every weight tensor, as a heatmap, histogram and statistics. **x live input** shows which connections carried signal; **zero it** / **restore** edit weights live |
-| MEMORY | cortex vs memory vs final answer; CA1's familiarity; the amygdala's verdict; the RAG database; your episodes; the pictures recalled |
-| RAG | the hippocampus as a network, every state and gate live: POT vector → entorhinal key → the store's 32 most active units → CA1's vote → the familiarity and trust gates → frontal's sum, name by name (cortex + memory + yours = final) → the amygdala's 7 inputs, 32 hidden units and value → the GO/HOLD gate → motor. Below it, **the whole store as one layer**: all 339,364 memories, one cell each, lit by how strongly this percept activates them, with the 32 recalled ringed. Hover any cell to see which memory it is, its picture, its rank and its share of the vote. Double-click the hippocampus, amygdala or database on the graph to open it |
-| OVERLAY | where POT looked, and the depth map |
+| MEMORY | FINAL = (1 - w) x cortex + w x memory, name by name; CA1's familiarity; the amygdala's verdict; your episodes; the 32 recalled pictures, each with a green bar for its share of CA1's vote |
+| RAG | the hippocampus as a network, every state and gate live: POT vector → entorhinal key → the store's 32 most active units → CA1's vote → GATES (familiarity, and the memory share *w* the CA1 comparator gave this input) → frontal's ledger, name by name (cortex %, memory %, final %) → the amygdala's 8 inputs, 32 hidden units and value → the GO/HOLD gate → motor. Below it, **the whole store as one layer**: all 339,364 memories, one cell each, in 8 labelled groups by source, lit by how strongly this percept activates them, with the 32 recalled ringed and the groups that hold them lit. Hover any cell to see which memory it is, its picture, its rank and its share of the vote |
+| OVERLAY | where POT looked on each pass, IT's attention, the depth map, and frontal's top guesses pass by pass |
 | GUIDE | for each region: what it does in a brain, what v2.B uses, where the two differ, and its live numbers |
+
+`--model TAG` opens a model a training run tagged (`train --tag TAG`) instead of the deployed one, to compare them on the same inputs; the title then says CANDIDATE. **lesions...** opens the list of connections to cut.
 
 ## Measured (test sets no stage ever saw)
 
 | | untrained | cortex | memory alone | **final** |
 |---|---|---|---|---|
-| images, CIFAR-100 (10,000; chance 1%) | 37.4% | 91.3% | 91.0% | **91.4%** |
-| images, Tiny-ImageNet (10,000; 200 classes) | 56.8% | 88.4% | 88.0% | **88.4%** |
-| images, **ImageNet photos** (7,820; 782 classes) | 69.7% | 86.2% | 86.7% | **86.4%** |
-| images, **ImageNet-R**: art, cartoons, toys, origami (6,041; 198 classes) | 68.6% | 94.5% | 94.0% | **94.7%** |
-| images, **ImageNet-Sketch**: pencil drawings (2,829; 918 classes) | 61.4% | 74.9% | 75.5% | **75.5%** |
-| sounds, ESC-50 fold 5 (400; 50 classes) | 47.2% | 89.5% | 85.0% | **89.5%** |
-| sounds, **AudioSet eval** (4,000; 429 names) | 20.1% | 35.2% | 32.6% | **35.9%** |
-| sounds, **FSD50K eval** (4,000; 167 names) | 39.2% | 65.6% | 60.5% | **65.9%** |
-| never-trained classes, Imagenette (2,000; 10 classes) -- a development set now | 79.5% | 73.3% | | **73.3%** |
+| images, CIFAR-100 (10,000; chance 1%) | 37.4% | 91.3% | 91.1% | **91.4%** |
+| images, Tiny-ImageNet (10,000; 200 classes) | 56.8% | 88.4% | 87.9% | **88.5%** |
+| images, **ImageNet photos** (7,820; 782 classes) | 69.7% | 86.2% | 86.6% | **86.5%** |
+| images, **ImageNet-R**: art, cartoons, toys, origami (6,041; 198 classes) | 68.6% | 94.5% | 94.0% | **94.6%** |
+| images, **ImageNet-Sketch**: pencil drawings (2,829; 918 classes) | 61.4% | 74.9% | 75.1% | **75.4%** |
+| sounds, ESC-50 fold 5 (400; 50 classes) | 47.2% | 89.5% | 84.2% | **89.2%** |
+| sounds, **AudioSet eval** (4,000; 429 names) | 20.1% | 35.2% | 32.3% | **35.8%** |
+| sounds, **FSD50K eval** (4,000; 167 names) | 39.2% | 65.6% | 60.3% | **65.7%** |
+| never-trained classes, Imagenette (2,000; 10 classes) -- a development set now | 79.5% | 75.9% | | **75.9%** |
 
 Every row is scored against all 1,629 names, by the exact name.
 - "cortex" is the cortex as it answered, with expertise (below). At the cautious strength alone (0.30), CIFAR's cortex scores 89.1%.
@@ -137,12 +150,12 @@ That was round 6. Rounds 7-9 (round 6's column repeated; round 7 was not deploye
 
 | | images | sounds (ESC-50) |
 |---|---|---|
-| lets through (GO) | 95%, of which 94.1% are right | 82%, of which 95.4% are right |
-| holds back (HOLD) | 5%, of which only 42.9% would have been right | 18%, of which 62.5% would have been right |
+| lets through (GO) | 94%, of which 94.3% are right | 81%, of which 95.7% are right |
+| holds back (HOLD) | 6%, of which only 41.4% would have been right | 19%, of which 62.3% would have been right |
 
 With no thalamic drive (for example, the ears' gate forced shut), it says HOLD instead of naming something.
 
-**Memory (RAG).** The database holds every training example: 339,364 (281,155 pictures, 58,209 sounds). The fitted trust is **0.128**: cortex does most of the work; memory adds 0.7 on AudioSet, 0.6 on sketches, 0.3 on FSD50K, 0.2 on CIFAR, ImageNet photos and ImageNet-R, and nothing on Tiny-ImageNet or ESC-50. Its jobs now are the familiarity signal that decides expertise, what you teach it (episodes), and the amygdala's inputs. See finding 7.
+**Memory (RAG).** The store holds a key for every training example: 339,364 (281,155 pictures, 58,209 sounds). For each input, CA1's comparator sets memory's share of the answer: on validation it averages **0.62**, and **0.04** when the true class is hidden from the store. Per test: CIFAR 0.74, Tiny 0.69, ImageNet photos 0.57, ImageNet-R 0.62, sketches 0.46, ESC-50 0.56, FSD50K 0.39, AudioSet 0.20, and 0.07 on the never-trained classes. It replaced one global trust (0.128), which left the answer below memory alone on ImageNet photos (86.1% vs 86.5% in round 10). Accuracy on the trained tests moved by at most 0.3 points: where memory is right, cortex mostly is too. What changed is that memory no longer drags things it has never seen. See finding 17.
 
 ## Findings, including the unflattering ones
 
@@ -186,7 +199,7 @@ With no thalamic drive (for example, the ears' gate forced shut), it says HOLD i
 7. **The cautious correction became too cautious, so expertise was added.** The 0.40/0.30 rule protects names never trained on; with ~1,070 of 1,075 picture names trained it cost ~3 validation points on all of them (0.30 -> 85.0%, 0.60 -> 88.0%).
    - Now the cautious strength answers first; an answer the hippocampus holds memories of is re-read at a stronger strength (0.75), chosen on validation. Cut `hippocampus->POT` and it is off.
    - A strong correction for EVERY answer scored higher on validation but cost never-trained classes 2.8 points; expertise cost them nothing.
-   - Side effect: memory's fitted trust fell from 0.21 to 0.03. The cortex now does nearly all the work, and RAG's contribution to accuracy is about zero.
+   - Side effect: memory's fitted trust fell from 0.21 to 0.03. The cortex now does nearly all the work, and RAG's contribution to accuracy is about zero. (The global trust has since been replaced by a per-input comparator: finding 17.)
 8. **Sounds: 10 times the names, 7 points lost on ESC-50.** 45,000 clips from AudioSet and FSD50K (one name per clip, AudioSet words mapped onto ESC-50's where they are the same sound) took AudioSet eval from 14.7% to 34.8% and FSD50K eval from 36.9% to 63.4%, and pictures gained 0.5 on validation. ESC-50 fell from 95.2% to 88.2%.
    - The errors are overlapping names, not deafness: crickets -> "insects", pouring water -> "liquid", chirping birds -> "bird vocalization", pig -> "livestock", and washing machine -> "engine" (no new washing-machine clips; hundreds of engines).
    - Logit adjustment for class frequency (Menon et al. 2021) did not fix it: on validation it traded ESC-50 (+2) for the new sounds (-3).
@@ -198,7 +211,9 @@ With no thalamic drive (for example, the ears' gate forced shut), it says HOLD i
 13. **Drawings were the gap, and training on them closed it.** Round 7 added 22,924 ImageNet-R pictures (art, cartoons, origami, toys, sculpture) and 10,748 ImageNet-Sketch drawings, plus 88 more photos per ImageNet class. ImageNet-R went 78.2% -> 94.2% and sketches 68.1% -> 75.5%. Pooled validation still fell slightly (82.3% -> 82.1%), because round 7 also added VGGSound, so round 7 was not deployed.
 14. **More sound data made every sound test worse.** VGGSound (11,049 YouTube clips mapped onto 185 of our names) took validation sounds 54.6% -> 53.1%, ESC-50 87.5% -> 86.8%, AudioSet 35.2% -> 34.6% and FSD50K 65.8% -> 64.0%. Round 8 is round 7 without it, and ESC-50 rose to 89.5%. More data is not automatically better; this was the second time it was measured (finding 10).
 15. **Half the training beat twice the training.** Round 8's curve: pictures flat from epoch 4 (87.5% -> 87.9%), sounds peaking at epoch 6 (54.7%) then falling to 52.3%, never-trained classes falling throughout. Keeping the best epoch (8 of 16) was not enough: under the one-cycle schedule that epoch was taken at a high learning rate, before the rate wound down. Round 9 trains 8 epochs, so the rate finishes decaying where validation peaks. Every test went up and the cortex trained in 110 minutes instead of 240.
-16. **The one remaining regression: things it has never been taught.** Imagenette went 79.5% (untrained) -> 77.4% (round 6) -> 74.4% -> 75.1% -> 73.3% (round 9). Every round trades some of the frozen networks' general knowledge for the names it practises. The next fix is a loss that keeps frontal's scores near the untrained ones on names absent from training. Choosing its strength needs an open-vocabulary *validation* split of its own, because Imagenette is the test.
+16. **The one remaining regression: things it has never been taught.** Imagenette went 79.5% (untrained) -> 77.4% (round 6) -> 74.4% -> 75.1% -> 73.3% (round 9). Every round trades some of the frozen networks' general knowledge for the names it practises. The next fix is a loss that keeps frontal's scores near the untrained ones on names absent from training. Choosing its strength needs an open-vocabulary *validation* split of its own, because Imagenette is the test. That loss was tried twice at a fixed weight (Learning without Forgetting, KL to the untrained scores): round 10 on the last pass, round 11 on every pass. Round 11 reached 77.5% never-trained (cortex alone 78.5%), but lost 0.1-2.0 points on every trained test and 0.28 on pooled validation, so neither was deployed. Both are kept (`--model r11`).
+17. **Memory got its say, and it barely changed the score.** A per-input comparator in CA1 gives memory 62% of the answer on validation instead of a flat 12.8%, and drops to 4% when the class is missing from the store. On the trained tests the final answer moved by at most 0.3 points, and it is still not always above the better of cortex and memory (ImageNet photos 86.5% vs memory alone 86.6%; ESC-50 89.2% vs cortex 89.5%). Never-trained classes rose 73.3% -> 75.9%, but most of that came from fewer novel pictures being re-read as "expert", not from memory's vote. Pooled validation was 82.66% vs round 9's 82.75%: by the selection rule this is not an improvement, and it was deployed because round 9's file cannot load into the new reader.
+18. **40% more data was a tie.** Round 12 added 34,337 ImageNet photos, 27,427 sketches and 74,404 AudioSet clips. Pooled validation went 82.67% -> 82.73%, which is 14 of 24,092 items. Sketches rose 75.4% -> 78.1%, FSD50K +1.0, ImageNet photos +0.6 and ESC-50 +0.8; AudioSet fell 1.8, ImageNet-R 0.9, Tiny 0.5, CIFAR 0.4, and never-trained classes 2.2 (75.9% -> 73.7%). It is kept (`--model r12`) but not deployed.
 
 ## Data
 
@@ -232,6 +247,9 @@ With no thalamic drive (for example, the ears' gate forced shut), it says HOLD i
 | `monitor.py` | the live training window |
 | `diagnose.py` | error breakdown per test set |
 | `ragview.py` | the RAG tab: the memory path and the whole store, drawn |
+| `brain3d.py` | the BRAIN 3D tab: its two modes, renderer (CPU only), camera and labels |
+| `brain_surface.py` | builds the brain's shape from fsaverage5 and grows the lobes on it from named gyri |
+| `circuits.py` | reads each region's real units, weights and activity for the lines mode, with hooks that only watch |
 | `verify_v2b.py` | the checks |
 | `dashboard.py`, `drawing.py`, `guide.py` | the console |
 | `lessons.py`, `LEARN.md` | the teaching material |

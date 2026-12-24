@@ -44,6 +44,31 @@ def _blocks(values: np.ndarray, count: int) -> np.ndarray:
     return blocks / peak if peak > 1e-9 else blocks * 0
 
 
+#  Column labels too wide for a narrow tile, shortest last.
+SHORT_LABELS = {"entorhinal key": ("key",), "memory vote": ("vote",),
+                "CA1 comparator": ("CA1",), "memory share": ("share",),
+                "spectrogram": ("spectro", "spec"), "identity": ("ident", "id"),
+                "V1 input": ("V1",), "from V4": ("V4",), "input": ("in",),
+                "depth 7x7": ("depth",), "image stats": ("stats",), "sound stats": ("stats",),
+                "TRN feedback": ("TRN",), "frontal q.": ("query",), "attention": ("attn",),
+                "to frontal": ("out",), "name scores": ("names",), "top 5 held": ("top 5",),
+                "V4 grid": ("V4",), "V4+depth in": ("in",), "where tokens": ("where",),
+                "what tokens": ("what",), "recalled": ("recall",)}
+
+
+def _shorter(label: str) -> list:
+    """Shorter forms of a column label, most readable first."""
+    import re
+    forms = [label] + list(SHORT_LABELS.get(label, ()))
+    block = re.fullmatch(r"block (\d+)", label)
+    if block:
+        forms += ["blk %s" % block.group(1), "b%s" % block.group(1)]
+    units = re.fullmatch(r"(\d+) units", label)
+    if units:
+        forms += [units.group(1)]
+    return forms
+
+
 def render(columns: list, width: int, height: int, max_nodes: int = 12):
     """columns: [(label, vector or None)] -> PIL RGB image."""
     from PIL import Image, ImageDraw, ImageFont
@@ -104,10 +129,16 @@ def render(columns: list, width: int, height: int, max_nodes: int = 12):
                 draw.ellipse(box, fill=_mix(C.UI_PANEL, C.UI_ACCENT, 0.12 + 0.88 * level),
                              outline=_mix(C.UI_DIM, C.UI_ACCENT, level))
         #  Cut each label to the room its column has, so neighbours in a
-        #  narrow tile never print over each other.
+        #  narrow tile never print over each other -- but abbreviate first:
+        #  cut letter by letter, ventral's ten columns all read "blo." and the
+        #  hippocampus showed "memory ." twice.
         room = width / count - 4
         sub = ("%d units" % size) if size else "silent"
         for line, dy, colour in ((label, 4, C.UI_MID), (sub, 16, C.UI_DIM)):
+            for short in _shorter(line):
+                if draw.textlength(short, font=font) <= room:
+                    line = short
+                    break
             while len(line) > 1 and draw.textlength(line, font=font) > room:
                 line = line[:-2] + "."
             w = draw.textlength(line, font=font)
@@ -224,3 +255,65 @@ def raster(rows: list, width: int, height: int, bins: int = 192):
     matrix = np.stack([_fit(r[None], 1, bins)[0] if r.size > bins else
                        np.pad(r, (0, bins - r.size)) for r in usable])
     return heatmap(matrix, width, height, signed=True)
+
+
+def _rounded(points: list, radius: float) -> list:
+    """The polyline with its square corners turned into arcs."""
+    out = [points[0]]
+    for before, at, after in zip(points[:-2], points[1:-1], points[2:]):
+        before, at, after = (np.asarray(p, np.float64) for p in (before, at, after))
+        a, b = before - at, after - at
+        la, lb = np.hypot(*a), np.hypot(*b)
+        if min(la, lb) < 1e-6:
+            continue
+        reach = min(radius, la / 2, lb / 2)
+        start, end = at + a / la * reach, at + b / lb * reach
+        for t in np.linspace(0, 1, 7):
+            out.append(tuple((1 - t) ** 2 * start + 2 * t * (1 - t) * at + t * t * end))
+    return out + [points[-1]]
+
+
+def board(width: int, height: int, wires: list, plates: list):
+    """ROUTING's wires and boxes. Drawn at twice the size and averaged down:
+    Tk's own lines have no antialiasing, so every slanted one was a staircase.
+
+    wires: (flat xy list, colour, width, dashed), each ending in an arrow.
+    plates: (box, fill, edge colour, edge width, colour of the left bar or None).
+    """
+    from PIL import Image, ImageDraw
+    k = 2
+    image = Image.new("RGB", (int(width) * k, int(height) * k), _rgb(C.UI_BG))
+    draw = ImageDraw.Draw(image)
+
+    def plate(box, fill, edge, thick, bar):
+        x0, y0, x1, y1 = (round(v * k) for v in box)
+        draw.rounded_rectangle((x0, y0, x1, y1), 5 * k, fill=_rgb(fill), outline=_rgb(edge),
+                               width=max(round(thick * k), 1))
+        if bar:
+            draw.rectangle((x0 + 5 * k, y0 + 8 * k, x0 + 7 * k, y1 - 8 * k), fill=_rgb(bar))
+
+    for item in plates[:1]:                   # the THALAMUS plate lies under the wires
+        plate(*item)
+    for flat, colour, thick, dashed in wires:
+        rgb = _rgb(colour)
+        points = [(flat[i] * k, flat[i + 1] * k) for i in range(0, len(flat), 2)]
+        tail, tip = np.array(points[-2], float), np.array(points[-1], float)
+        along = (tip - tail) / max(np.hypot(*(tip - tail)), 1e-6)
+        across = np.array((-along[1], along[0]))
+        long, half = 7.5 * k, 3.4 * k
+        path = _rounded(points[:-1] + [tuple(tip - along * long * 0.8)], 9 * k)
+        if dashed:
+            path = np.array(path)
+            run = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(path, axis=0).T))])
+            for s in np.arange(0, run[-1], 8 * k):
+                t = np.linspace(s, min(s + 4.5 * k, run[-1]), 4)
+                draw.line([(np.interp(v, run, path[:, 0]), np.interp(v, run, path[:, 1])) for v in t],
+                          fill=rgb, width=round(thick * k))
+        else:
+            draw.line(path, fill=rgb, width=round(thick * k), joint="curve")
+        draw.polygon([tuple(tip), tuple(tip - along * long + across * half),
+                      tuple(tip - along * long * 0.75), tuple(tip - along * long - across * half)],
+                     fill=rgb)
+    for item in plates[1:]:
+        plate(*item)
+    return image.reduce(k)

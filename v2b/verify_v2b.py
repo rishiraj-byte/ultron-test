@@ -219,7 +219,9 @@ def main() -> int:
     # ------------------------------------------------------------------
     section("8. HIPPOCAMPUS -- RETRIEVAL-AUGMENTED MEMORY")
     bank, _ = brain.hippocampus.size
-    check("the consolidated memory is loaded", bank > 1000, "%s memories" % f"{bank:,}")
+    check("the consolidated memory is loaded, keyed by this entorhinal",
+          bank > 1000 and not brain.hippocampus.problem,
+          brain.hippocampus.problem or "%s memories" % f"{bank:,}")
     hits = 0
     for c in range(0, 100, 2):
         thought = brain.perceive(image=Image.fromarray(images[by_class[c][1]]))
@@ -229,8 +231,13 @@ def main() -> int:
     if record:
         t = record["test"]["image"]
         check("adding memory does not make cortex worse", t["fused"] >= t["cortex"] - 0.3,
-              "cortex %.1f%% -> with memory %.1f%% (trust %.2f)"
-              % (t["cortex"], t["fused"], record["trust"]))
+              "cortex %.1f%% -> with memory %.1f%% (memory's share %.2f)"
+              % (t["cortex"], t["fused"], t["memory_weight"]))
+        g = record["comparator"]
+        check("CA1 trusts memory less when the store cannot know the answer",
+              g["hidden_class_replay"]["memory_weight"] < 0.8 * g["validation"]["memory_weight"],
+              "memory's share %.2f on validation, %.2f with the class hidden from the store"
+              % (g["validation"]["memory_weight"], g["hidden_class_replay"]["memory_weight"]))
 
     # ------------------------------------------------------------------
     section("9. TEACHING IT, AND THE AMYGDALA")
@@ -317,16 +324,18 @@ def main() -> int:
           "the %d most active of %s units are the %d recalled" % (
               len(strongest), f"{len(similarity):,}", len(recalled)))
     #  Not tautological: "final" is read from the scores frontal actually
-    #  summed, "cortex" from cortex's own, and the memory term is rebuilt from
-    #  trust x familiarity x vote. With no episode applying, they must add up.
+    #  answered with, "cortex" from cortex's own, "memory" from CA1's vote,
+    #  and w from the comparator. With no episode applying, they must agree.
     ledger = rag.get("ledger", [])
     episodes_apply = any(e["applies"] for e in rag.get("episodes", []))
-    worst = max((abs(r["final"] - r["cortex"] - r["memory"]) for r in ledger), default=1.0)
-    check("RAG view: cortex + trust x familiarity x vote = what frontal summed",
-          bool(ledger) and ledger[0]["name"] == seen.answer
-          and (episodes_apply or worst < 1e-3),
-          "top '%s' = the answer; worst row off by %.1e" % (
-              ledger[0]["name"] if ledger else "-", worst))
+    w = rag.get("weight", -1.0)
+    worst = max((abs(r["final"] - ((1 - w) * r["cortex"] + w * r["memory"])) for r in ledger),
+                default=1.0)
+    check("RAG view: (1 - w) x cortex + w x memory = what frontal answered",
+          bool(ledger) and ledger[0]["name"] == seen.answer and 0 <= w <= 1
+          and (episodes_apply or worst < 1e-4),
+          "top '%s' = the answer; w %.3f; worst row off by %.1e" % (
+              ledger[0]["name"] if ledger else "-", w, worst))
     regions = brain.networks()
     empty = [r for r, parts in regions.items() if not sum(p.numel() for _, m in parts for p in m.parameters())]
     check("every region's weights are reachable for the WEIGHTS view", not empty,

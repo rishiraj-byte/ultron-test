@@ -4,7 +4,7 @@ Every idea here has a lesson you can run. It also has a dashboard tab that shows
 
 ```
 python -m v2b.lessons 1          # ...through 7
-python -m v2b.dashboard          # WEIGHTS and ACTIVITY tabs
+python -m v2b.dashboard          # WEIGHTS and ACTIVITY tabs; BRAIN 3D shows where each part sits; its "lines" mode opens the real network inside it
 ```
 
 ---
@@ -45,7 +45,7 @@ The phrase rows are the trick. SigLIP 2 was trained so that a photo of a dog and
 
 That's why v2.B can name about 1,600 things, most of which it never trained on. The temporal lobe's sound scores reach frontal directly, over the **arcuate fasciculus**. A single map from CLAP's space into SigLIP's was tried first. Fitted on words alone, it named test sounds only 17.5% right (CLAP alone: 89.8%), because even inside CLAP sounds and words don't sit in quite the same place.
 
-**ACTIVITY** shows the encoding happening, block by block:
+**ACTIVITY** (pick a lobe in FOCUS) shows the encoding happening, block by block:
 - how strongly each patch is represented;
 - where attention went;
 - a raster of which MLP neurons fired (amber) or were pushed below zero (blue), for every block.
@@ -99,19 +99,18 @@ To swap a pretrained network, change one line in `config_v2b.py`, then run `pyth
 The steps follow the anatomy. The RAG tab draws each one live, left to right, with its real numbers:
 
 1. **Entorhinal cortex:** a trained projection turns POT's vector into a memory key.
-2. **The store:** 237,001 examples, searched with faiss: every picture and sound the cortex trained on (CIFAR-100, Tiny-ImageNet, ImageNet photos, ESC-50, AudioSet, FSD50K).
-3. **CA1:** the 32 nearest memories vote. Closer matches count more; that "sharpness" is trained. CA1 also judges **familiarity**, meaning how close the nearest memory really is. For something unlike anything stored, the vote fades.
-   - It doesn't always work. In the build before ImageNet photos, a church (never trained) had Tiny-ImageNet altars as its nearest memories at similarity 0.76; the gate stayed open (0.89), memory voted 79% "altar", and the answer flipped from cortex's "church" to "altar". Memory cost never-trained classes 4.4 points then.
-   - Now the stronger correction makes cortex right far more often, the fitted trust is 0.075, and memory barely moves an answer (never-trained: cortex 77.4%, final 77.4%). Watch any of this in the RAG tab.
+2. **The store:** one key and one label for every picture and sound the cortex trained on (339,364: CIFAR-100, Tiny-ImageNet, ImageNet photos, art and sketches, ESC-50, AudioSet, FSD50K), searched exactly. Only the keys are kept: the vectors they were made from are never searched.
+3. **CA1 votes:** the 32 nearest memories vote for their labels. Closer matches count more; that "sharpness" is trained.
+4. **CA1 compares:** a small trained network (10 inputs, 16 hidden units) reads how close the memories are, how much they agree, how sure cortex is, and whether the two agree, and sets **w**, memory's share of the answer: answer = (1 - w) x cortex + w x memory.
+   - Why per input: one global weight (the old "trust") was fitted once for everything, came out at 0.13-0.23, and left the answer *below* memory alone (ImageNet photos 86.1% vs 86.5%). Where memory is right cortex is often right too, but not always, and the cases differ in ways CA1 can see.
+   - Why it doesn't drag novel things: CA1 was fitted with a fifth of the classes hidden from the store, so it saw what recall looks like when memory cannot know the answer, and learned to give memory less there. An earlier gate failed at exactly that: a church (never trained) recalled Tiny-ImageNet altars at similarity 0.76 and the answer flipped to "altar".
+5. **Amygdala:** hears cortex, and the hippocampus's recall directly: how sure each is, whether they agree, and the share CA1 gave memory. It predicts whether the answer is right and sends motor a verdict, GO or HOLD, with that confidence. HOLD means "not sure".
 
-4. **Trust:** CA1's vote is added to cortex's scores with a trained weight, fitted on the validation set.
-5. **Amygdala:** hears cortex, and the hippocampus's recall directly: how sure each is and whether they agree. It predicts whether the answer is right and sends motor a verdict, GO or HOLD, with that confidence. HOLD means "not sure".
-
-**The store is one layer of units.** Each memory's stored key works like one neuron's weights, and its activation is the cosine with this percept's key. Searching the store means asking which 32 of those 237,001 units fire hardest. The RAG tab draws the whole layer, one cell per memory.
+**The store is one layer of units.** Each memory's stored key works like one neuron's weights, and its activation is the cosine with this percept's key. Searching the store means asking which 32 of those 339,364 units fire hardest. The RAG tab draws the whole layer, one cell per memory. MEMORY shows the 32 recalled pictures, each with its share of CA1's vote.
 
 The entorhinal projection was trained **leave-one-out**: each training example had to be recognised by its neighbours with itself removed. That's exactly the position a new picture is in.
 
-**Teaching it** adds a memory; no weights change. In the dashboard, type the right name next to "no, it's a:". Your episodes take their own, direct path: an episode that matches (nearly) this same input votes for its label, up to 40 logits, fading with similarity. "Nearly" is measured per trained model: 0.975 similarity now, above what two different pictures of one class reach 99.5% of the time (a fixed 0.80 once renamed every bear after you taught one). They can't go through CA1, because the trust CA1 learns is small (0.075 now) and a correction would never win. It is tested to relabel the picture you taught, but not every other picture of that class.
+**Teaching it** adds a memory; no weights change. In the dashboard, type the right name next to "no, it's a:" and press TEACH. Your episodes take their own, direct path: an episode that matches (nearly) this same input votes for its label, up to 40 logits, fading with similarity. "Nearly" is measured per trained model: 0.975 similarity now, above what two different pictures of one class reach 99.5% of the time (a fixed 0.80 once renamed every bear after you taught one). They don't go through CA1's vote: one taught memory among 32 recalled would be outvoted by the 31 others. It is tested to relabel the picture you taught, but not every other picture of that class.
 
 ---
 

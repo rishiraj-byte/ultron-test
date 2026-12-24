@@ -133,12 +133,24 @@ KEY_DIM = 256                    # entorhinal key width
 MEMORY_K = 32                    # memories recalled per percept
 MEMORY_SHARPNESS = 20.0          # CA1 starting temperature (then trained)
 MEMORY_FLOOR = 1e-4              # smallest memory probability (log of it is the floor)
+#  CA1's COMPARATOR (memory.CA1): a 10 -> GATE_HIDDEN -> 1 network deciding per
+#  input how much of the answer comes from memory. Fitted on validation, as
+#  the single trust it replaced was. GATE_NOVEL_SHARE of the validation
+#  classes are also replayed with every memory of their own class hidden from
+#  the store, so the comparator sees what an input memory cannot know looks
+#  like -- the case that cost never-trained classes 77.8 -> 74.7 in round 10.
+#  Fixed beforehand, not tuned: Imagenette (never trained) has guided earlier
+#  choices and is reported, not optimised.
+GATE_HIDDEN = 16
+GATE_STEPS = 600
+GATE_NOVEL_SHARE = 0.2
 #  EPISODIC memory -- what YOU taught it -- has its own path, separate from
-#  the consolidated RAG vote. It had to: the trust CA1 learns for the
+#  the consolidated RAG vote. It had to: the trust CA1 learned for the
 #  consolidated vote came out at 0.031 (memory of the training set is
 #  redundant with a cortex trained on the same set), and routed through that,
 #  a correction you typed moved frontal's scores by under 0.3 logits -- it
-#  could never win. An episode instead votes directly, fading linearly from
+#  could never win. One taught item among ~340,000 memories would still be one
+#  voice in 32 through the comparator. An episode instead votes directly, fading linearly from
 #  EPISODE_VOTE logits at cosine 1.0 (the same thing again) to nothing at
 #  EPISODE_SIMILARITY.
 EPISODE_SIMILARITY = 0.80        # fallback only: train.py sets it per model, below
@@ -222,6 +234,9 @@ AUDIOSET_EXTRA_FILES = ("data/part_00-00000-of-00001.parquet",
 SOUND_EXTRA_UPTO = 300
 #  Refuse to start below this much free space on the cache drive: it shares
 #  D: with the page file, which grew by GBs under memory pressure (2026-10-05).
+#  An unattended run waits until this much of the 6.4 GB card is free. An open
+#  dashboard holds ~4.9 GB; the two together would spill into system memory.
+GPU_FREE_GB = 4.5
 DISK_HEADROOM_GB = 1.5
 #  8-BIT GRIDS (round 7). occ_grid and it_grid (49 places x 1,152 numbers per
 #  picture) were 51.6 of the cache's 59 GB at 16 bits, with D: down to 1.7 GB
@@ -426,6 +441,33 @@ IMAGE_NEAR_COPY = 0.97
 #  training pictures; the same bar on the round-7 photos would drop 6,374
 #  same-class lookalikes, so they keep IMAGE_NEAR_COPY (125 dropped).
 REND_NEAR_COPY = 0.93
+#  ROUND 12 (2026-12-23): more of the three sources that paid before, because
+#  five candidates on the same data had landed within 0.5 validation points.
+#  Counting what each name had trained on said where: 502 of the 554 sound
+#  names had under 300 clips and 374 under 100, against a median of 157
+#  pictures per picture name; sketches were the weakest picture test (75.4%).
+#  (1) the next PHOTO3_PER_CLASS photos of each ImageNet class (144 -> 188 to
+#  train on); (2) every remaining ImageNet-Sketch sketch; (3) AudioSet's
+#  unbalanced parts 02-13, for names under SOUND3_UPTO clips, never a
+#  catch-all.
+#
+#  Result (2026-12-24): a tie, 82.73 vs 82.67, with never-trained classes down
+#  2.2 points. Not deployed; STATE.md has every test. So this is back to False,
+#  exactly the deployed model's data: with True, a plain --refit would rebuild
+#  the deployed memory out of round 12's. Set it True to refit or resume r12.
+#
+#  A second PC downloads and picks (v2b/pc_side/pc_fetch.py): it has the disk,
+#  this laptop has the GPU. Only what is trained on comes here, to ROUND12_DIR
+#  on C:, with the photos' encoded grids (4.8 GB): D: had 9.1 GB free and the other two splits need ~7 of them. The
+#  sounds went to C: too once D: was down to 1.8 GB with the sketches written
+#  (another project had put 2.9 GB there meanwhile) against the 2.7 they need.
+TRAIN_ON_ROUND12 = False
+ROUND12_DIR = Path.home() / "brainai_round12"
+ROUND12_ON_C = ("img_inet_more3", "aud_r12_train")   # cache files that live there, by prefix
+PHOTO3_PER_CLASS = 44
+SKETCH2_PER_CLASS = 35
+SOUND3_UPTO = 1000
+SOUND3_MAX = 75_000                      # 36 KB each: 2.7 GB of C:
 TRAIN_ON_MORE_SOUNDS = True
 SOUND_CAP = 600                  # training clips per name: no name drowns the rest
 SOUND_BROAD_CAP = 300            # ...and fewer for catch-alls (music, speech, ...)
@@ -487,6 +529,30 @@ EPOCHS = 8
 #  the zero-shot path.
 LABEL_SMOOTHING = 0.1
 FEATURE_DROPOUT = 0.1
+#  ZERO-SHOT KEEP (round 10). Never-trained classes have fallen every round:
+#  79.5 untrained -> 77.4 (round 6) -> 74.4 -> 75.1 -> 73.3 (round 9), and at
+#  full correction round 9's curve fell 74.1 -> 42.1 over its 8 epochs. The
+#  correction learns to pull every picture toward the names it trains on.
+#  Learning without Forgetting (Li & Hoiem 2016) with the untrained network as
+#  the teacher: on each batch's pictures, KL from the zero-shot scores over
+#  all 1,629 names to the trained ones, at temperature ZERO_SHOT_T (x T^2, as
+#  in distillation). The weight is fixed beforehand, not tuned: Imagenette is
+#  the only never-trained set and it is the test. 0 turns it off.
+#  Round 10 (1.0, last pass only): never-trained cortex 73.3 -> 77.8, but
+#  memory's global trust rose 0.128 -> 0.233 and pulled it back to 74.7 final;
+#  pooled validation fell 82.75 -> 82.58. Not deployed. Refitted with CA1's
+#  comparator (r10rag) memory took back less (cortex 77.9 -> final 76.2).
+#  Round 11 (1.0, every pass, 2026-12-11): never-trained cortex 78.5, final
+#  77.5 (deployed 75.9), but pooled validation 82.39 vs the deployed 82.67 and
+#  every trained test lower (ESC-50 87.2 vs 89.2, ImageNet-R 93.4 vs 94.6).
+#  Not deployed; OFF again, so the next run reproduces the deployed cortex.
+ZERO_SHOT_KEEP = 0.0
+ZERO_SHOT_T = 2.0
+#  Round 10 held only the LAST pass to the zero-shot answer, and the loop split:
+#  CIFAR by pass 91.0, 91.1, 85.4 -- the passes it left free beat round 9, the
+#  one that answers did not. True holds every pass, weighted as the main loss
+#  weights them (PASS_WEIGHTS). False reproduces round 10 exactly.
+ZERO_SHOT_EVERY_PASS = True
 LR = 3e-4
 WEIGHT_DECAY = 0.01
 PASS_WEIGHTS = (0.25, 0.5, 1.0)
@@ -524,7 +590,7 @@ VALUE_EPOCHS = 200
 ENCODE_BATCH = 48               # So400m returns 28 layers of activations per image
 
 # ---------------------------------------------------------------------------
-# Dashboard -- the v2 console's look, kept
+# Dashboard and training window
 # ---------------------------------------------------------------------------
 
 UI_BG = "#05070a"
@@ -551,3 +617,7 @@ UI_PASS_MS = 700
 UI_RAG_STAGE_MS = 220
 UI_MIN_WIDTH = 1360
 UI_MIN_HEIGHT = 820
+#  Recalled memories the dashboard fetches pictures for, on the worker
+#  thread: an ImageNet picture is a parquet read, too slow for a redraw.
+#  16 is what the MEMORY tab shows (two rows of 8).
+UI_RECALLED_SHOWN = 16

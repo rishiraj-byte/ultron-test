@@ -219,8 +219,16 @@ class Dashboard:
     # -- model ----------------------------------------------------------
     def _boot(self) -> None:
         def work():
-            from v3.console import Console
-            console = Console(self.device, prefer="developed")
+            #  A failure here used to die inside the thread: the window sat on
+            #  "loading" with nothing said (1 Dec: CUDA out of memory, the card
+            #  shared with v2.B's dashboard and another training job).
+            try:
+                from v3.console import Console
+                console = Console(self.device, prefer="developed")
+            except Exception as failure:                      # noqa: BLE001
+                print("v3 could not load: %s" % failure, flush=True)
+                self.queue.put(("error", "could not load: %s" % str(failure)[:160]))
+                return
             self.queue.put(("ready", console))
         threading.Thread(target=work, daemon=True).start()
 

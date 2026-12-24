@@ -77,7 +77,7 @@ def load(device):
     for m in (cortex, entorhinal, ca1, amygdala):
         m.eval()
     stored = np.load(C.MEMORY_BANK)
-    bank = torch.from_numpy(stored["vectors"].astype(np.float32)).to(device)
+    bank = torch.from_numpy(stored["keys"].astype(np.float32)).to(device)       # entorhinal keys
     bank_labels = torch.from_numpy(stored["labels"]).to(device)
     words = torch.from_numpy(np.load(T._path("words.npy"))).to(device)
     return (dims, cortex, entorhinal, ca1, amygdala, bank, bank_labels, words,
@@ -102,34 +102,26 @@ def diagnose(device) -> dict:
     sound_rows = torch.from_numpy(kinds == "sound").to(device)
     trained = set(bank_labels.unique().tolist())
     report = {"checkpoint_finished": record.get("finished"), "memories": len(bank),
-              "trust": float(ca1.trust), "gate_half_open": float(ca1.familiar_at),
-              "sets": {}}
+              "gate_half_open": float(ca1.familiar_at), "sets": {}}
     for label, kind, part in SETS:
         if not T._path("%s_%s.labels.npy" % (kind, part)).exists():
             continue
         cache = T.Cache(kind, part, dims)
         logits, vectors, per_pass, y = T.run(cortex, cache, words, device)
         logits, y = logits.to(device), y.to(device)
-        memory, closest = [], []
-        for start in range(0, len(vectors), 1024):
-            lp, cl = T._recall(entorhinal, ca1, bank, bank_labels,
-                               vectors[start:start + 1024].to(device), vocab)
-            memory.append(lp)
-            closest.append(cl)
-        memory, closest = torch.cat(memory), torch.cat(closest)
+        memory, similar = T.recall(ca1, bank, bank_labels, T.keys_of(entorhinal, vectors),
+                                   vocab)
+        closest = similar[:, 0]
         gate = ca1.familiarity(closest)
-        #  EXPERTISE, exactly as train.decide(): an answer the store holds
-        #  memories of is re-read at keep_expert; the memory term is unchanged.
+        #  EXPERTISE and the comparator, exactly as train.py measured them.
         cautious_logits = logits
-        fused = logits + ca1.trust * gate[:, None] * memory
+        hi = None
         if keep_expert is not None and keep_expert > cautious:
             cortex.pot.keep.fill_(keep_expert)
             hi = T.run(cortex, cache, words, device)[0].to(device)
             cortex.pot.keep.fill_(cautious)
-            expert = known[fused.argmax(-1)]
-            logits = torch.where(expert[:, None], hi, logits)
-            fused = logits + ca1.trust * gate[:, None] * memory
-        value = amygdala(Amygdala.features(logits, memory, fused, closest))
+        logits, fused, weight, _ = T.Recalled(logits, memory, similar, y, known, hi).decide(ca1, 1.0)
+        value = amygdala(Amygdala.features(logits, memory, fused, closest, weight))
         go = value >= C.ABSTAIN_BELOW
 
         n = len(y)
@@ -171,6 +163,7 @@ def diagnose(device) -> dict:
             "memory_broke": int((cortex_right & ~right).sum()),
             "closest_median": round(float(closest.median()), 3),
             "gate_open_share": round(float((gate >= 0.5).float().mean() * 100), 1),
+            "memory_weight": round(float(weight.mean()), 3),
             "truth_is_trained_class": round(float(truth_trained.float().mean() * 100), 1),
             "go_share": round(float(go.float().mean() * 100), 1),
             "right_when_go": round(float(right[go].float().mean() * 100), 1) if go.any() else None,
@@ -191,8 +184,8 @@ def diagnose(device) -> dict:
 
 
 def show(report: dict) -> None:
-    print("\nv2.B DIAGNOSIS   memories %d   CA1 trust %.3f   gate half-open at %.3f"
-          % (report["memories"], report["trust"], report["gate_half_open"]))
+    print("\nv2.B DIAGNOSIS   memories %d   familiarity half-open at %.3f"
+          % (report["memories"], report["gate_half_open"]))
     print("%-27s %6s %7s %7s %7s %13s %6s %5s %8s"
           % ("test", "n", "cortex", "memory", "final", "95% interval", "top-5", "GO", "right|GO"))
     for label, s in report["sets"].items():
@@ -207,8 +200,10 @@ def show(report: dict) -> None:
               % (e["named_with_other_sense"], e["coarser_cifar_name"]))
         print("  another trained name               %5d   an untrained name  %5d"
               % (e["another_trained_name"], e["an_untrained_name"]))
-        print("  memory fixed %d, broke %d   closest memory median %.3f, gate open on %.0f%%"
-              % (s["memory_fixed"], s["memory_broke"], s["closest_median"], s["gate_open_share"]))
+        print("  memory fixed %d, broke %d   closest memory median %.3f, familiar %.0f%%, "
+              "memory's share of the answer %.2f"
+              % (s["memory_fixed"], s["memory_broke"], s["closest_median"], s["gate_open_share"],
+                 s["memory_weight"]))
         print("  what if only this sense's names could answer: cortex %.1f%%  final %.1f%%"
               % (w["cortex"], w["final"]))
         print("  top confusions: " + "; ".join("%s -> %s %d" % tuple(c)

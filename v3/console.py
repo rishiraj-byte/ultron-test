@@ -40,6 +40,18 @@ v3 interaction console -- a %d-neuron spiking brain
 """
 
 
+STIMULUS_CLASSES = 20       # v3 checkpoints use 5; room to grow without a rebuild
+
+
+def write_stimuli(cache, small, classes: int) -> None:
+    """Cut the test images of the first `classes` classes out of v2's cache."""
+    streams = torch.load(cache, map_location="cpu", weights_only=False)
+    tokens, labels = streams["image"]["test"]
+    keep = labels < classes
+    torch.save({"tokens": tokens[keep].clone(), "labels": labels[keep].clone(),
+                "classes": classes}, small)
+
+
 class Console:
     def __init__(self, device: str = "cpu", prefer: str = "auto"):
         """`prefer` picks which checkpoint to load: trained, developed, or auto.
@@ -87,12 +99,22 @@ class Console:
         self._load_stimuli()
 
     def _load_stimuli(self) -> None:
+        #  The console shows 200 test images, but they sat inside v2's 1.58 GB
+        #  stream cache. Memory-mapping that file reserves all 1.58 GB at once;
+        #  with v3's network loaded only 1.39 GB was left (1 Dec, beside the
+        #  v2.B dashboard) and Windows killed the process with an access
+        #  violation -- no error, the window just never appeared. So the test
+        #  images of the first STIMULUS_CLASSES classes are cut out once into a
+        #  small file (~50 MB) and read from there. v2_streams.pt is only read.
+        small = cfg.PROJECT_ROOT / "data" / "v3_stimuli.pt"
         cache = cfg.PROJECT_ROOT / "data" / "v2_streams.pt"
-        if not cache.exists():
-            self.stimuli = self.labels = None
-            return
-        streams = torch.load(cache, weights_only=False)
-        tokens, labels = streams["image"]["test"]
+        if not (small.exists() and torch.load(small)["classes"] >= self.classes):
+            if not cache.exists():
+                self.stimuli = self.labels = None
+                return
+            write_stimuli(cache, small, max(self.classes, STIMULUS_CLASSES))
+        saved = torch.load(small)
+        tokens, labels = saved["tokens"], saved["labels"]
         keep = labels < self.classes
         self.stimuli = tokens[keep][:200].to(self.device)
         self.labels = labels[keep][:200].to(self.device)

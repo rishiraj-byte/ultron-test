@@ -36,3 +36,6 @@ results/*.jsonl
 
 # Empty stderr captures from detached training runs.
 *.err
+
+# Where the PC that downloads training data is, on the owner's private network.
+v2b/pc_side/pc_address.txt

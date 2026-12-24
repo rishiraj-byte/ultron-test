@@ -21,9 +21,10 @@ HOW v2.B WORKS, ONE PERCEPT
  7  POT        fuses dorsal + STS into one vector for frontal
  8  FRONTAL    compares that vector with every name it knows, forms a guess,
                and sends the guess back to POT -- and to the thalamus. 3 passes.
- 9  MEMORY     hippocampus queries its RAG DATABASE (237,001 stored examples)
-               for the 32 most similar; they vote. CA1 sets how much the vote
-               counts. Episodes you taught it match directly.
+ 9  MEMORY     hippocampus queries its RAG DATABASE (339,364 stored examples)
+               for the 32 most similar; they vote. CA1's comparator sets the
+               share of the answer the vote gets, per input. Episodes you
+               taught it match directly.
 10  AMYGDALA   hears cortex's answer AND the hippocampus's recall directly,
                and decides GO or HOLD, with a confidence score (0-1).
 11  MOTOR      GO: the answer goes to you. HOLD: "not sure -- maybe X".
@@ -72,10 +73,9 @@ REGIONS = {
                   "(pooled to 7x7 for the circuit).",
                   "Where V4 'ends' inside a transformer is a choice (half way, block 13), "
                   "not a measurement. Real V1 is not a transformer and learned from your life."),
-    "ventral": ("The VENTRAL STREAM, the 'what' pathway: from occipital (V1 -> V4) into "
-                "inferotemporal cortex (IT), in the temporal lobe, where it ends. "
-                "Inferotemporal cortex, in the temporal lobe: the end of the ventral 'what' "
-           "stream. Neurons here respond to whole objects and faces.",
+    "ventral": ("The ventral stream, the 'what' pathway: from occipital (V1 -> V4) into "
+                "inferotemporal cortex (IT), in the temporal lobe, where it ends. Neurons "
+                "there respond to whole objects and faces.",
            "Blocks 14-27 of the same SigLIP 2 network plus its pooling head. Its output "
            "lives in the same space as the names frontal holds, so it can be named "
            "with no training at all.",
@@ -126,22 +126,22 @@ REGIONS = {
                 "Real frontal plans, decides and produces language; here it only picks "
                 "a name. The loop is 3 steps, not continuous."),
     "hippocampus": ("Stores episodes and recalls them by similarity (pattern "
-                    "completion). Entorhinal cortex is its gateway; CA1/subiculum "
-                    "send what is recalled back to cortex.",
+                    "completion). Entorhinal cortex is its gateway; CA1 compares what "
+                    "is recalled with what cortex is saying, and sends it back to cortex.",
                     "Retrieval-augmented recognition. ENTORHINAL: a trained projection "
-                    "into memory keys. STORE: 237,001 examples -- every picture and sound "
-                    "cortex trained on -- searched with faiss. CA1: the 32 "
-                    "nearest vote, with a trained sharpness and a trained trust. "
-                    "EPISODES you taught it vote directly when they match this same input. "
-                    "CA1 also judges FAMILIARITY: the vote fades for inputs unlike anything "
-                    "stored. Imperfectly: before ImageNet photos, a church (never "
-                    "trained) found Tiny-ImageNet altars at 0.76, the gate stayed open and "
-                    "memory flipped 'church' to 'altar' (-4.4 points on never-trained "
-                    "classes). Now trust is 0.075 and memory barely moves an answer.",
-                    "No consolidation over sleep, no forgetting, no replay. The trust CA1 "
-                    "learned is small (0.075): memory of what cortex already knows adds "
-                    "little on top of cortex -- its value is as a second opinion and as "
-                    "the place new things are learned without training."),
+                    "of POT's vector into a memory key. STORE: one key and label for every "
+                    "picture and sound cortex trained on, searched exactly. CA1: the 32 "
+                    "nearest vote (closer ones louder), then a small trained COMPARATOR "
+                    "reads how close they are, how much they agree, and how sure cortex "
+                    "is, and sets the share of the answer memory gets: answer = (1 - w) "
+                    "x cortex + w x memory. It was trained with a fifth of the classes "
+                    "hidden from the store, so it learned to trust memory less when "
+                    "memory cannot know the answer. EPISODES you taught vote directly "
+                    "when they match the same input again.",
+                    "Before the comparator, one global trust was learned (0.13 to 0.23), "
+                    "and the answer scored below memory alone: ImageNet photos 86.1% vs "
+                    "86.5% (round 10). No consolidation over sleep, no forgetting, no "
+                    "replay; the store is fixed after training except for your episodes."),
     "amygdala": ("Assigns value -- good or bad, safe or threatening -- makes important "
                  "things memorable, and can stop an action (its central nucleus drives "
                  "freezing via the brainstem). It is directly and reciprocally wired to "

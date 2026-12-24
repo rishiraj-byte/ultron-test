@@ -5,7 +5,8 @@ brain.py -- v2.B assembled. `BrainV2B.perceive()` is the entry point.
                      -> occipital + parietal     (dorsal: where)
                      -> temporal (auditory cortex)
          -> STS (sight meets sound) + dorsal -> POT <-> frontal, 3 passes
-         -> hippocampus: recall similar memories (RAG), CA1 votes
+         -> hippocampus: recall similar memories (RAG); CA1 reads them and
+            decides how far to trust them for this input
          -> amygdala: how likely is this answer good? + your good/bad tags
          -> motor: the answer, or "not sure"
 
@@ -42,16 +43,16 @@ class Thought:
     top: list                       # [(name, p)] final, fused
     cortex_top: list                # [(name, p)] cortex alone
     memory_top: list                # [(name, p)] memory alone
+    memory_weight: float            # CA1's comparator: share of the answer from memory
     per_pass: list                  # per pass: [(name, p)] top 3 (cortex)
     gains: list                     # per pass: relay -> gain
     modalities: list
-    recalled: list                  # [(similarity, name, weight, what)]
+    recalled: list                  # [(similarity, name, source)], nearest first
     tags: list                      # [(episode, similarity)] your taught memories that applied
     feeling: float                  # -1 bad .. +1 good, as shown
     episode: int
     kind: str
     elapsed_ms: float
-    trust: float                    # CA1's learned weight on memory
     source: str = ""
     retina: np.ndarray | None = None
     depth: np.ndarray | None = None
@@ -73,7 +74,9 @@ class Thought:
         head = ("HOLD, not sure -- maybe %s (%.0f%%)" % (self.answer, 100 * self.confidence)
                 if self.abstained else "GO: %s (%.0f%%)" % (self.answer, 100 * self.confidence))
         others = ", ".join("%s %.0f%%" % (n, 100 * p) for n, p in self.top[1:3])
-        memory = ("memory says %s" % self.memory_top[0][0]) if self.memory_top else "no memory"
+        memory = ("memory says %s, %.0f%% of the answer" % (self.memory_top[0][0],
+                                                            100 * self.memory_weight)
+                  if self.memory_top else "no memory")
         return "%s. also: %s. %s; amygdala confidence %.2f." % (
             head, others or "-", memory, self.value)
 
@@ -108,7 +111,12 @@ class BrainV2B:
         names, kinds = data.vocabulary()
         if checkpoint is not None and checkpoint.exists():
             saved = torch.load(checkpoint, map_location=self.device, weights_only=False)
-            if saved.get("models") == self.models() and saved.get("dims") == asdict(self.dims):
+            if "comparator.0.weight" not in saved.get("ca1", {}):
+                #  Written before CA1 had its comparator: its memory readout
+                #  was one global trust, and this code has no such parameter.
+                self.mismatch = ("%s predates the RAG reader -- refit it: python -m v2b.train "
+                                 "--refit" % checkpoint.name)
+            elif saved.get("models") == self.models() and saved.get("dims") == asdict(self.dims):
                 self.cortex.load_state_dict(saved["cortex"])
                 self.entorhinal.load_state_dict(saved["entorhinal"])
                 self.ca1.load_state_dict(saved["ca1"])
@@ -127,10 +135,10 @@ class BrainV2B:
         self.hippocampus.similar_at = self.episode_bar
         if self.record and bank is not None:
             self.hippocampus.load_bank(bank)
+            self.mismatch = self.mismatch or self.hippocampus.problem
         for episode in self.hippocampus.kept:
             self.frontal.learn_word(episode.label, episode.kind)
         self._build_lexicon()
-        self.hippocampus.reindex()
 
     def _build_lexicon(self) -> None:
         """The temporal lobe's sound vocabulary, matching frontal's names row for row."""
@@ -211,43 +219,38 @@ class BrainV2B:
                      torch.tensor([wave is not None and bool(np.size(wave))], device=d))
         return f, extra
 
-    # -- memory and value, shared with training ----------------------------------
-    def remember_and_value(self, cortex_logits, embedding, recalled_batch):
-        """cortex logits + recalled memories -> (memory logp, fused, value).
+    # -- memory and value ---------------------------------------------------------
+    def recollect(self, cortex_logits, recalled):
+        """cortex's scores + what was recalled -> memory's answer, frontal's
+        answer, how much of it came from memory, and the amygdala's value.
 
-        The same function scores training batches and live percepts, so what
-        the dashboard shows is exactly what was measured.
+        The same CA1 and amygdala modules score training's batches
+        (train.decide); this is the one-percept version of that rule.
         """
-        vocab = cortex_logits.shape[-1]
-        k = max(1, max((len(r) for r in recalled_batch), default=1))
-        sim = torch.zeros(len(recalled_batch), k, device=cortex_logits.device)
-        lab = torch.zeros(len(recalled_batch), k, dtype=torch.long, device=cortex_logits.device)
-        wt = torch.zeros(len(recalled_batch), k, device=cortex_logits.device)
-        for row, found in enumerate(recalled_batch):
-            for col, (s, label, weight, _) in enumerate(found[:k]):
-                sim[row, col], lab[row, col], wt[row, col] = s, label, weight
-        if not any(recalled_batch):
-            memory = torch.full_like(cortex_logits, float(np.log(1.0 / vocab)))
-        else:
-            memory = self.ca1.vote(sim, lab, wt, vocab)
+        d, vocab = cortex_logits.device, cortex_logits.shape[-1]
         w = self.wiring
-        use = float(w.open("POT->hippocampus") and w.open("hippocampus->frontal"))
-        closest = sim[:, 0] if any(recalled_batch) else torch.zeros(len(recalled_batch),
-                                                                     device=sim.device)
-        #  Memory only votes as strongly as the input is familiar.
-        familiar = self.ca1.familiarity(closest) if any(recalled_batch) else torch.zeros_like(closest)
-        self.last_familiarity = familiar
-        fused = cortex_logits + use * self.ca1.trust * familiar[:, None] * memory
+        if recalled:
+            sim = torch.tensor([[s for s, _, _ in recalled]], device=d)
+            lab = torch.tensor([[label for _, label, _ in recalled]], device=d)
+            memory = self.ca1.vote(sim, lab, vocab)
+        else:
+            sim = torch.zeros(1, 1, device=d)
+            memory = torch.full_like(cortex_logits, 1.0 / vocab)
+        use = float(bool(recalled) and w.open("POT->hippocampus") and w.open("hippocampus->frontal"))
+        fused, weight, gate_inputs = self.ca1.fuse(cortex_logits, memory, sim, use)
+        closest = sim[:, 0] if recalled else torch.zeros(1, device=d)
+        self.last_familiarity = self.ca1.familiarity(closest) if recalled else torch.zeros(1, device=d)
         #  The amygdala hears memory's opinion straight from the hippocampus
         #  (CA1/subiculum -> basolateral amygdala). Cut that and it judges on
-        #  cortex alone: memory looks uniform and nothing looks familiar.
-        if not (w.open("POT->hippocampus") and w.open("hippocampus->amygdala")):
-            memory_seen = torch.full_like(cortex_logits, float(np.log(1.0 / vocab)))
-            closest = torch.zeros_like(closest)
+        #  cortex alone: memory looks uniform, nothing looks familiar, and no
+        #  part of the answer came from memory as far as it can tell.
+        if recalled and w.open("POT->hippocampus") and w.open("hippocampus->amygdala"):
+            heard = (memory, closest, weight)
         else:
-            memory_seen = memory
-        features = Amygdala.features(cortex_logits, memory_seen, fused, closest)
-        return memory, fused, self.amygdala(features), features
+            heard = (torch.full_like(cortex_logits, 1.0 / vocab), torch.zeros_like(closest),
+                     torch.zeros_like(weight))
+        features = Amygdala.features(cortex_logits, heard[0], fused, heard[1], heard[2])
+        return memory, fused, weight, self.amygdala(features), features, gate_inputs
 
     # -- one percept --------------------------------------------------------------
     @torch.no_grad()
@@ -275,14 +278,14 @@ class BrainV2B:
         final = out.passes[-1]
         names, w = self.frontal.names, self.wiring
 
-        recalled = []
+        recalled, similarity, key = [], None, None
         if w.open("POT->hippocampus"):
-            recalled = self.hippocampus.recall(final.embedding.cpu().numpy(), names)[0]
-        memory, fused, value, seen = self.remember_and_value(final.logits, final.embedding, [recalled])
+            key, similarity, recalled = self.hippocampus.search(final.embedding[0].cpu().numpy())
+        memory, fused, weight, value, seen, gate = self.recollect(final.logits, recalled)
 
         #  EXPERTISE (hippocampus->POT): an answer the store holds memories of
         #  is re-read with the stronger correction chosen on validation. The
-        #  memory term still comes from the cautious embedding -- the space the
+        #  recall still comes from the cautious embedding -- the space the
         #  store was built in. Exactly train.py's rule.
         expert = False
         keep_lo = float(self.cortex.pot.keep)
@@ -297,8 +300,8 @@ class BrainV2B:
                 with torch.no_grad():
                     self.cortex.pot.keep.fill_(keep_lo)
             expert = True
-            memory, fused, value, seen = self.remember_and_value(
-                out.passes[-1].logits, final.embedding, [recalled])
+            memory, fused, weight, value, seen, gate = self.recollect(out.passes[-1].logits,
+                                                                      recalled)
         answering = out.passes[-1]
 
         # EPISODIC memory: what you taught it, for (nearly) this same input.
@@ -307,10 +310,10 @@ class BrainV2B:
         tags = self.hippocampus.episodes_like(final.embedding[0].cpu().numpy())
         hippocampal = w.open("POT->hippocampus") and w.open("hippocampus->frontal")
         amygdalar = w.open("POT->amygdala") and w.open("amygdala->frontal")
-        for episode, similarity in tags:
+        for episode, cosine in tags:
             if episode.label not in names:
                 continue
-            pull = self.hippocampus.strength(similarity)
+            pull = self.hippocampus.strength(cosine)
             #  The episode's own sense: "train", "hen", "harmonica"... are both
             #  a picture name and a sound name, and names.index() finds the
             #  picture first -- a taught sound would have voted for a picture.
@@ -358,8 +361,8 @@ class BrainV2B:
         kind = "image" if frames else "sound"
         answer = answer_top[0][0] if answer_top else ""
         said = decision if answer_top else "-"
-        rag = self.trace_memory(answering.logits, final.embedding, memory, fused, seen, recalled,
-                                value_now, said, answer,
+        rag = self.trace_memory(answering.logits, final.embedding, key, similarity, memory, fused,
+                                weight, gate, seen, recalled, value_now, said, answer,
                                 {"amygdala_on": amygdala_on, "taught_raised": raised,
                                  "low_drive": drive < C.MIN_DRIVE})
         rag["expertise"] = {"used": expert, "keep": self.keep_expert, "cautious_keep": keep_lo}
@@ -367,15 +370,16 @@ class BrainV2B:
         thought = Thought(
             answer=answer, confidence=answer_top[0][1] if answer_top else 0.0,
             value=value_now, abstained=abstained, top=answer_top,
-            cortex_top=top(answering.logits), memory_top=top(memory) if recalled else [],
+            cortex_top=top(answering.logits),
+            memory_top=top(memory.clamp_min(1e-12).log()) if recalled else [],
+            memory_weight=float(weight[0]),
             per_pass=[top(p.logits, 3) for p in out.passes],
             gains=[{k: float(v[0]) for k, v in p.gains.items()} for p in out.passes],
             modalities=modalities,
-            recalled=[(s, names[l] if l < len(names) else "?", wt, what)
-                      for s, l, wt, what in recalled],
+            recalled=[(s, names[l] if l < len(names) else "?", self.hippocampus.source(i))
+                      for s, l, i in recalled],
             tags=tags, feeling=feeling, episode=episode, kind=kind,
-            elapsed_ms=(time.perf_counter() - start) * 1000,
-            trust=float(self.ca1.trust.detach()), source=source,
+            elapsed_ms=(time.perf_counter() - start) * 1000, source=source,
             familiarity=float(self.last_familiarity[0]) if recalled else 0.0,
             retina=extra.get("retina"), depth=extra.get("depth"), wave=wave,
             attention=[p.attention[0].cpu().numpy() for p in out.passes],
@@ -391,62 +395,71 @@ class BrainV2B:
                     "POT->frontal", "frontal->motor", "hippocampus->POT")
 
     @torch.no_grad()
-    def trace_memory(self, cortex_logits, embedding, memory, fused, features, recalled,
-                     value_now: float, decision: str, answer: str, causes: dict) -> dict:
+    def trace_memory(self, cortex_logits, embedding, key, similarity, memory, fused, weight,
+                     gate_inputs, features, recalled, value_now: float, decision: str,
+                     answer: str, causes: dict) -> dict:
         """Every state and gate between POT and motor for one percept -- what
-        the dashboard's RAG view draws. Nothing is estimated: each number is
-        read back from the tensors perceive() used, or recomputed by the same
-        modules, and `causes` are the branches perceive() actually took (a
-        review found the first version inferring them, and blaming a taught
-        episode whenever POT->amygdala was cut)."""
+        the dashboard's RAG tab draws. Nothing is estimated: each number
+        is read back from the tensors perceive() used, or recomputed by the
+        same modules, and `causes` are the branches perceive() actually took
+        (a review found the first version inferring them, and blaming a
+        taught episode whenever POT->amygdala was cut)."""
         hippo, ca1, names = self.hippocampus, self.ca1, self.frontal.names
         gates = {name: bool(self.wiring.open(name)) for name in self.MEMORY_PATHS}
-        query = embedding[0].float().cpu().numpy()
         familiar = float(self.last_familiarity[0]) if recalled else 0.0
         use = gates["POT->hippocampus"] and gates["hippocampus->frontal"]
-        trace = {"query": query, "bank": len(hippo.bank_labels), "gates": gates, "use": use,
-                 "k": C.MEMORY_K, "sharpness": float(ca1.sharpness), "trust": float(ca1.trust),
+        w = float(weight[0])
+        trace = {"query": embedding[0].float().cpu().numpy(), "bank": len(hippo.bank_labels),
+                 "gates": gates, "use": use, "k": C.MEMORY_K, "sharpness": float(ca1.sharpness),
                  "familiar_at": float(ca1.familiar_at),
                  "familiar_width": float(ca1.familiar_width), "familiarity": familiar,
-                 "closest": float(recalled[0][0]) if recalled else 0.0}
-
-        # ENTORHINAL -> the store, read as one layer of units.
-        key, similarity = (hippo.activation(query) if gates["POT->hippocampus"]
-                           else (np.zeros(C.KEY_DIM, np.float32), np.zeros(0, np.float32)))
-        trace["key"], trace["similarity"] = key, similarity.astype(np.float32)
+                 "closest": float(recalled[0][0]) if recalled else 0.0, "weight": w,
+                 #  The store, read as one layer: this percept's key and its
+                 #  cosine with every stored key -- the search recall() made.
+                 "key": key if key is not None else np.zeros(C.KEY_DIM, np.float32),
+                 "similarity": (similarity.astype(np.float32) if similarity is not None
+                                else np.zeros(0, np.float32))}
 
         # CA1: the k recalled memories and the share of the vote each carried
         # (softmax of similarity x sharpness, exactly as CA1.vote computes it).
-        sims = np.array([s for s, *_ in recalled], np.float32)
+        sims = np.array([s for s, _, _ in recalled], np.float32)
         strength = np.exp((sims - sims.max()) * trace["sharpness"]) if len(sims) else sims
         strength = strength / strength.sum() if len(sims) else strength
         trace["recalled"] = [
-            {"index": hippo.index_of(what[1]), "similarity": float(s), "strength": float(g),
-             "label": names[label] if label < len(names) else "?", "source": what[1]}
-            for (s, label, _, what), g in zip(recalled, strength)]
+            {"index": i, "similarity": float(s), "strength": float(g),
+             "label": names[label] if label < len(names) else "?", "source": hippo.source(i)}
+            for (s, label, i), g in zip(recalled, strength)]
         votes: dict = {}
         for row in trace["recalled"]:
             votes[row["label"]] = votes.get(row["label"], 0.0) + row["strength"]
         trace["votes"] = sorted(votes.items(), key=lambda kv: -kv[1])[:8]
 
-        # The sum frontal makes, name by name: cortex + memory term (+ episodes).
-        # Rows: frontal's leaders, cortex's, and what memory actually voted
-        # for -- not topk of a flat memory, which is arbitrary ties.
+        # CA1's comparator: what it read, its hidden layer, the weight it chose.
+        net = ca1.comparator
+        trace["comparator"] = {
+            "inputs": dict(zip(CA1.GATE_FEATURES, gate_inputs[0].tolist())),
+            "hidden": net[1](net[0](gate_inputs))[0].float().cpu().numpy(),
+            "weight_net": float(ca1.weight(gate_inputs)[0]), "weight": w, "used": use}
+
+        # What frontal answered, name by name: (1 - w) x cortex + w x memory,
+        # then your episodes. Rows: frontal's leaders, cortex's, and what
+        # memory actually voted for.
         vocab = fused.shape[-1]
+        p_cortex = cortex_logits[0].float().softmax(-1)
+        p_final = fused[0].softmax(-1)
         candidates = set(fused[0].topk(min(8, vocab)).indices.tolist())
         candidates.update(cortex_logits[0].topk(min(5, vocab)).indices.tolist())
         if recalled:
-            voted = (memory[0] > float(np.log(C.MEMORY_FLOOR)) + 1e-3).nonzero().flatten()
+            voted = (memory[0] > 1e-6).nonzero().flatten()
             candidates.update(voted[memory[0, voted].argsort(descending=True)[:5]].tolist())
         ledger = []
         for i in candidates:
-            c, m, final = float(cortex_logits[0, i]), float(memory[0, i]), float(fused[0, i])
-            term = float(use) * trace["trust"] * familiar * m
-            ledger.append({"name": names[i], "cortex": c, "memory_logp": m, "memory": term,
-                           "episodes": final - c - term, "final": final})
+            c, m = float(p_cortex[i]), float(memory[0, i]) if recalled else 0.0
+            ledger.append({"name": names[i], "cortex": c, "memory": m,
+                           "mixed": (1 - w) * c + w * m, "final": float(p_final[i])})
         trace["ledger"] = sorted(ledger, key=lambda r: -r["final"])
 
-        # AMYGDALA: its 7 inputs, its hidden layer, its own value, the verdict.
+        # AMYGDALA: its inputs, its hidden layer, its own value, the verdict.
         net = self.amygdala.net
         hidden = net[1](net[0](features))
         value_net = float(torch.sigmoid(net[2](hidden))[0])
@@ -475,7 +488,7 @@ class BrainV2B:
         hippocampal = gates["POT->hippocampus"] and gates["hippocampus->frontal"]
         amygdalar = gates["POT->amygdala"] and gates["amygdala->frontal"]
         trace["episodes"] = []
-        for e, s in zip(hippo.kept, hippo.episode_scores(query)):
+        for e, s in zip(hippo.kept, hippo.episode_scores(trace["query"])):
             route = hippocampal if e.valence > 0 else amygdalar if e.valence < 0 else False
             state = ("too far" if float(s) < hippo.similar_at
                      else "unknown name" if e.label not in names
@@ -488,7 +501,8 @@ class BrainV2B:
         return trace
 
     def _record_views(self, thought: Thought, out, f: Features) -> None:
-        """The columns the network diagrams draw, and what each arrow carried."""
+        """The columns the NETWORKS tab draws for every region -- the lobes'
+        from their recorded blocks -- and what each arrow carried."""
         def v(x):
             if x is None:
                 return None
@@ -523,8 +537,13 @@ class BrainV2B:
             "ventral": lobe("ventral", "from V4") + [("identity", v(f.identity[0]) if sees else None)],
             "parietal": lobe("parietal", "input") + [("depth 7x7", v(f.par_cells[0, :, -C.DEPTH_STATS]) if sees else None)],
             "temporal": lobe("temporal", "spectrogram") + [("identity", v(f.aud_identity[0]) if hears else None)],
-            "hippocampus": [("recalled", v([r[0] for r in thought.recalled]) if thought.recalled else None),
-                            ("memory vote", v([p for _, p in thought.memory_top]) if thought.memory_top else None)],
+            "hippocampus": [("entorhinal key", v(thought.rag["key"]) if thought.recalled else None),
+                            ("recalled", v([r[0] for r in thought.recalled]) if thought.recalled else None),
+                            ("memory vote", v([p for _, p in thought.memory_top]) if thought.memory_top else None),
+                            #  CA1's comparator: its hidden layer and the share
+                            #  of the answer it gave memory.
+                            ("CA1 comparator", v(thought.rag["comparator"]["hidden"]) if thought.recalled else None),
+                            ("memory share", v([thought.memory_weight]) if thought.recalled else None)],
             "amygdala": [("inputs", v(list(thought.amygdala_inputs.values()))),
                          ("value", v([thought.value]))],
         }

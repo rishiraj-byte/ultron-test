@@ -7,15 +7,16 @@ THE PATH, left to right, every state and gate live for this percept:
       -> STORE: every memory is one unit whose weights are its stored key;
          its activation is the cosine with this percept's key
       -> the k most active -> CA1 vote (softmax of similarity x sharpness)
-      -> FAMILIARITY gate -> TRUST gate -> + cortex = frontal's scores
-      -> AMYGDALA (7 inputs -> 32 hidden -> value) -> GO / HOLD gate -> MOTOR
+      -> CA1 COMPARATOR (10 inputs -> 16 hidden -> w): memory's share of
+         the answer, for this input -> (1 - w) x cortex + w x memory
+      -> AMYGDALA (8 inputs -> 32 hidden -> value) -> GO / HOLD gate -> MOTOR
     plus the EPISODES you taught, on their own direct path.
 
 THE WHOLE STORE as that one layer: each cell is one stored memory, grouped by
 where it came from and sorted by label, lit by this percept. Before anything
 is perceived it shows what is stored; hover any cell to see that memory.
 
-Everything is drawn into one PIL image, as drawing.py does: 218,623 cells as
+Everything is drawn into one PIL image, as drawing.py does: 339,364 cells as
 Tk rectangles would take seconds per frame.
 """
 
@@ -26,13 +27,25 @@ import numpy as np
 from v2b import config_v2b as C
 from v2b.drawing import _blocks, _mix, _rgb
 
+#  Where a memory came from, by its source's prefix; first match wins, so the
+#  renditions are matched before the ImageNet photos they share a prefix with.
 GROUPS = (("cifar", "CIFAR-100 pictures"), ("tiny", "Tiny-ImageNet pictures"),
-          ("inet", "ImageNet photos"), ("esc50", "ESC-50 sounds"))
+          ("inet-imr", "ImageNet-R art"), ("inet-sketch", "ImageNet-Sketch"),
+          ("inet", "ImageNet photos"), ("esc50", "ESC-50 sounds"),
+          ("aset", "AudioSet sounds"), ("fsd", "FSD50K sounds"))
 #  Cosine -> colour. Low is near the background so the few memories this
-#  percept really activates stand out of ~219,000.
+#  percept really activates stand out of ~340,000.
 RAMP = ((0.0, "#0b1016"), (0.40, "#123a5a"), (0.72, C.UI_COOL), (0.90, C.UI_FG),
         (1.0, C.UI_ACCENT))
 STAGES = ("POT", "ENTORHINAL", "STORE", "CA1", "GATES", "FRONTAL", "AMYGDALA", "MOTOR")
+
+
+def group_of(source: str) -> str:
+    prefix = str(source).split(":")[0]
+    for start, title in GROUPS:
+        if prefix.startswith(start):
+            return title
+    return prefix or "other"
 
 
 def _font(size: int, bold: bool = False):
@@ -61,10 +74,11 @@ class StoreLayout:
         self.labels = np.asarray(labels)
         self.sources = sources
         self.names = names
-        prefix = np.array([str(s).split(":")[0].split("-")[0] for s in sources])
+        group = np.array([group_of(s) for s in sources])
+        titles = [t for _, t in GROUPS]
         self.groups = []
-        for key, title in GROUPS + tuple((p, p) for p in sorted(set(prefix) - {g for g, _ in GROUPS})):
-            members = np.flatnonzero(prefix == key)
+        for title in titles + sorted(set(group) - set(titles)):
+            members = np.flatnonzero(group == title)
             if len(members):
                 #  Sorted by label, so a class is one contiguous run of cells.
                 members = members[np.lexsort((members, self.labels[members]))]
@@ -120,7 +134,7 @@ class StoreLayout:
             for _, members in self.groups:
                 change = np.r_[0, np.cumsum(np.diff(self.labels[members]) != 0)]
                 rank[members] = change
-            tint = {0: C.UI_COOL, 1: C.UI_GOOD, 2: C.UI_ACCENT}
+            tint = dict(enumerate((C.UI_COOL, C.UI_GOOD, C.UI_ACCENT) * 4))
             colour = np.zeros((len(first), 3), np.uint8)
             for g, (_, members) in enumerate(self.groups):
                 inside = np.isin(first, members) & filled[:, 0]
@@ -174,16 +188,31 @@ class _Pen:
         return self.font(size, bold).getlength(s)
 
     def fit(self, s, room, size=10, bold=False) -> str:
-        """s, cut to what fits in `room` pixels."""
-        while s and self.width(s, size, bold) > room:
+        """s, cut to what fits in `room` pixels -- with an ellipsis, so a cut
+        reads as a cut and not as a typo ("act = cosine(key, its")."""
+        if self.width(s, size, bold) <= room:
+            return s
+        while s and self.width(s + "…", size, bold) > room:
             s = s[:-1]
-        return s
+        return s + "…" if s else ""
 
-    def wrap(self, s, room, size=10) -> list:
+    def lines(self, xy, s, room, colour=C.UI_FG, size=10, most=2, step=13, bold=False) -> int:
+        """s word-wrapped into at most `most` lines (the last one cut if it
+        must be); -> the y below them."""
+        x, y = xy
+        wrapped = self.wrap(s, room, size, bold) or [""]
+        if len(wrapped) > most:
+            wrapped = wrapped[:most - 1] + [" ".join(wrapped[most - 1:])]
+        for line in wrapped:
+            self.text((x, y), self.fit(line, room, size, bold), colour, size, bold)
+            y += step
+        return y
+
+    def wrap(self, s, room, size=10, bold=False) -> list:
         lines, line = [], ""
         for word in s.split():
             trial = (line + " " + word).strip()
-            if line and self.width(trial, size) > room:
+            if line and self.width(trial, size, bold) > room:
                 lines.append(line)
                 line = word
             else:
@@ -275,7 +304,10 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
     gates = t.get("gates", {})
     lit = [bool(t) and reveal > s for s in range(len(STAGES))]
     # columns: POT | ENT | STORE | CA1 | GATES | FRONTAL | AMYGDALA | MOTOR
-    shares = (0.06, 0.07, 0.12, 0.13, 0.13, 0.23, 0.16, 0.10)
+    #  Widths follow what each box writes. At 1,350 px the old split
+    #  (0.06 .. 0.23 .. 0.16) cut GATES' formula and the amygdala's input names
+    #  while FRONTAL's table left a third of its box empty.
+    shares = (0.055, 0.07, 0.13, 0.115, 0.15, 0.20, 0.18, 0.10)
     gap = 18
     usable = width - gap * (len(shares) + 1)
     xs, x = [], gap
@@ -298,9 +330,11 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
     x0, x1 = frame(0, "POT")
     q = t.get("query")
     pen.column((x0 + x1) // 2, top + 24, bottom - 26, q, lit[0], 18, C.UI_ACCENT)
-    pen.text(((x0 + x1) // 2, bottom - 8),
-             pen.fit("%d units" % (len(q) if q is not None else 1152), x1 - x0 - 4),
-             C.UI_MID, 10, anchor="ms")
+    units = len(q) if q is not None else 1152
+    #  "1152 units" filled the narrow POT box edge to edge; the number alone
+    #  when it would touch the border.
+    count = "%d units" % units if pen.width("%d units" % units) <= x1 - x0 - 10 else "%d" % units
+    pen.text(((x0 + x1) // 2, bottom - 8), count, C.UI_MID, 10, anchor="ms")
     link(0, "", not gates.get("POT->hippocampus", True))
 
     # 2. Entorhinal key
@@ -315,8 +349,8 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
     x0, x1 = frame(2, "STORE  (DG/CA3)")
     sim = t.get("similarity")
     pen.text((x0 + 6, top + 22), pen.fit("%s units" % f"{n:,}", x1 - x0 - 10), C.UI_MID, 10)
-    pen.text((x0 + 6, top + 35), pen.fit("act = cosine(key, its key)", x1 - x0 - 10),
-             C.UI_DIM, 10)
+    #  Two lines at most: the bars below start at top + 62.
+    pen.lines((x0 + 6, top + 35), "act = cosine(key, its key)", x1 - x0 - 10, C.UI_DIM, 10)
     recalled = t.get("recalled", [])
     if lit[2] and recalled:
         sims = [r["similarity"] for r in recalled]
@@ -333,8 +367,10 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
                             fill=_mix(C.UI_PANEL, C.UI_COOL, 0.35 + 0.65 * (i == 0)))
         pen.text((x0 + 6, base + 4), pen.fit("the %d most active" % len(sims), x1 - x0 - 10),
                  C.UI_FG, 10)
-        pen.text((x0 + 6, base + 16), pen.fit("closest %.3f  k-th %.3f" % (sims[0], sims[-1]),
-                                               x1 - x0 - 10), C.UI_MID, 10)
+        spread = "closest %.3f  k-th %.3f" % (sims[0], sims[-1])
+        if pen.width(spread) > x1 - x0 - 10:
+            spread = "closest %.2f  k-th %.2f" % (sims[0], sims[-1])
+        pen.text((x0 + 6, base + 16), pen.fit(spread, x1 - x0 - 10), C.UI_MID, 10)
     elif t and lit[2]:
         why = ("POT->hippocampus cut" if not gates.get("POT->hippocampus", True)
                else "the store is empty")
@@ -347,13 +383,16 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
     if lit[3]:
         pen.text((x0 + 6, top + 22), pen.fit("softmax(sim x %.1f)" % t.get("sharpness", 0),
                                              x1 - x0 - 10), C.UI_MID, 10)
+        #  The name gets the whole width and the share sits at the end of its
+        #  bar: beside the name it cut "suspension bridge" to "suspension bri".
+        pct_w = int(pen.width("100%")) + 6
         for i, (name, share) in enumerate(t.get("votes", [])[:7]):
             yy = top + 42 + i * 22
-            pen.text((x0 + 6, yy), pen.fit(name, x1 - x0 - 46), C.UI_FG, 10)
-            w = int((x1 - x0 - 12) * share)
+            pen.text((x0 + 6, yy), pen.fit(name, x1 - x0 - 12), C.UI_FG, 10)
+            w = int((x1 - x0 - 12 - pct_w) * share)
             pen.d.rectangle((x0 + 6, yy + 12, x0 + 6 + max(w, 1), yy + 17),
                             fill=_rgb(C.UI_GOOD))
-            pen.text((x1 - 6, yy), "%.0f%%" % (100 * share), C.UI_MID, 10, anchor="ra")
+            pen.text((x1 - 6, yy + 9), "%.0f%%" % (100 * share), C.UI_MID, 10, anchor="ra")
     link(3, "", not gates.get("hippocampus->frontal", True))
 
     # 5. The gates on memory's vote
@@ -362,53 +401,84 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
     if lit[4]:
         fam, at, wd = t.get("familiarity", 0), t.get("familiar_at", 0), t.get("familiar_width", 1)
         y = top + 26
+        #  Explanations wrap rather than cut, and everything below moves down
+        #  with them: the box has ~45 px to spare at its smallest.
         if t.get("recalled"):
-            pen.text((x0 + 6, y), "FAMILIARITY  %.2f" % fam,
+            pen.text((x0 + 6, y), pen.fit("FAMILIARITY  %.2f" % fam, room, 11, True),
                      C.UI_GOOD if fam >= 0.5 else C.UI_ALERT, 11, True)
-            pen.text((x0 + 6, y + 15), pen.fit("sigmoid((%.3f-%.3f)/%.3f)"
-                                               % (t.get("closest", 0), at, wd), room), C.UI_MID, 10)
-            pen.gauge(x0 + 6, y + 31, x1 - x0 - 12, fam, True,
+            y = pen.lines((x0 + 6, y + 15), "sigmoid((%.3f - %.3f) / %.3f)"
+                          % (t.get("closest", 0), at, wd), room, C.UI_MID, 10)
+            pen.gauge(x0 + 6, y + 3, x1 - x0 - 12, fam, True,
                       C.UI_GOOD if fam >= 0.5 else C.UI_ALERT, mark=0.5)
-            pen.text((x0 + 6, y + 46), "familiar" if fam >= 0.5 else "NOVEL: memory muted",
-                     C.UI_MID, 10)
+            pen.text((x0 + 6, y + 18), pen.fit("familiar" if fam >= 0.5 else
+                                               "NOVEL: memory muted", room), C.UI_MID, 10)
         else:
             pen.text((x0 + 6, y), "FAMILIARITY  --", C.UI_ALERT, 11, True)
-            pen.text((x0 + 6, y + 15), pen.fit("nothing recalled to judge", room), C.UI_MID, 10)
-            pen.gauge(x0 + 6, y + 31, x1 - x0 - 12, 0, False, C.UI_ALERT, mark=0.5)
-        y += 72
-        trust = t.get("trust", 0)
-        pen.text((x0 + 6, y), "TRUST  %.3f" % trust, C.UI_COOL, 11, True)
-        pen.text((x0 + 6, y + 15), pen.fit("fitted on validation", room), C.UI_MID, 10)
-        pen.gauge(x0 + 6, y + 31, x1 - x0 - 12, trust, True, C.UI_COOL)
-        y += 56
+            y = pen.lines((x0 + 6, y + 15), "nothing recalled to judge", room, C.UI_MID, 10)
+            pen.gauge(x0 + 6, y + 3, x1 - x0 - 12, 0, False, C.UI_ALERT, mark=0.5)
+        y += 44
+        #  CA1's comparator: a trained 10 -> 16 -> 1 net that reads the
+        #  recall and cortex's own certainty and sets memory's share of this
+        #  answer. It replaced one global trust (0.13-0.23), which left the
+        #  answer below memory alone on ImageNet photos (86.1% vs 86.5%).
+        share = t.get("weight", 0.0)
         open_ = t.get("use", False)
-        pen.text((x0 + 6, y), pen.fit("to frontal: %s" % ("x %.3f" % (trust * fam) if open_
-                                                          else "CUT"), room),
-                 C.UI_FG if open_ else C.UI_ALERT, 10)
+        pen.text((x0 + 6, y), pen.fit("MEMORY SHARE  %.2f" % share, room, 11, True),
+                 C.UI_COOL, 11, True)
+        y = pen.lines((x0 + 6, y + 15), "CA1 comparator, this input", room, C.UI_MID, 10)
+        pen.gauge(x0 + 6, y + 3, x1 - x0 - 12, share, open_, C.UI_COOL)
+        y += 22
+        if open_:
+            pen.text((x0 + 6, y), pen.fit("%.2f x cortex" % (1 - share), room), C.UI_FG, 10)
+            pen.text((x0 + 6, y + 13), pen.fit("+ %.2f x memory" % share, room), C.UI_GOOD, 10)
+        else:
+            pen.text((x0 + 6, y), pen.fit("to frontal: CUT", room), C.UI_ALERT, 10)
+        inputs = (t.get("comparator") or {}).get("inputs", {})
+        y += 32
+        for name in ("cortex sure", "memory sure", "cortex = memory"):
+            if name in inputs and y < bottom - 10:
+                pen.text((x0 + 6, y), pen.fit("%.2f %s" % (inputs[name], name), room),
+                         C.UI_DIM, 10)
+                y += 13
     link(4)
 
     # 6. Frontal's sum, name by name
     e = t.get("expertise") or {}
-    x0, x1 = frame(5, "FRONTAL  scores%s" % (
-        "  (expert re-read, keep %.2f)" % e["keep"] if e.get("used") else
-        "  (keep %.2f)" % e["cautious_keep"] if e.get("cautious_keep") is not None else ""))
+    x0, x1 = frame(5, "FRONTAL  scores")
+    #  The expert note on its own line, beside the column heads: in the title
+    #  it was cut to "(expert re-read, kee".
+    note = ("expert re-read, keep %.2f" % e["keep"] if e.get("used") else
+            "keep %.2f" % e["cautious_keep"] if e.get("cautious_keep") is not None else "")
     if lit[5]:
+        #  Probabilities, as frontal mixes them: (1 - w) x cortex + w x memory,
+        #  then your episodes ("yours": what they moved the mixed answer by).
         rows = t.get("ledger", [])[:8]
-        yours = ["%+.1f" % r["episodes"] if abs(r["episodes"]) > 0.05 else "" for r in rows]
-        narrow = x1 - x0 < 260
-        cells = [("cx" if narrow else "cortex", ["%.1f" % r["cortex"] for r in rows]),
-                 ("+mem" if narrow else "+memory", ["%+.1f" % r["memory"] for r in rows])]
-        if any(yours):
-            cells.append(("+you" if narrow else "+yours", yours))
-        cells.append(("=" if narrow else "=final", ["%.1f" % r["final"] for r in rows]))
-        #  Columns laid out right to left by their widest entry, so numbers
-        #  never land on names; the name gets what is left.
-        edges, right = [], x1 - 8
-        for head, values in reversed(cells):
-            edges.insert(0, right)
-            right -= max(pen.width(v, 10, True) for v in values + [head]) + 8
-        name_room = right - (x0 + 6) - 4
-        y = top + 24
+        yours = ["%+.0f" % (100 * (r["final"] - r["mixed"])) if abs(r["final"] - r["mixed"]) > 0.005
+                 else "" for r in rows]
+        def columns(narrow):
+            cells = [("cx" if narrow else "cortex", ["%.0f%%" % (100 * r["cortex"]) for r in rows]),
+                     ("mem" if narrow else "memory", ["%.0f%%" % (100 * r["memory"]) for r in rows])]
+            if any(yours):
+                cells.append(("+you" if narrow else "+yours", yours))
+            cells.append(("=" if narrow else "=final", ["%.0f%%" % (100 * r["final"]) for r in rows]))
+            #  Columns laid out right to left by their widest entry, so numbers
+            #  never land on names; the name gets what is left.
+            edges, right = [], x1 - 8
+            for head, values in reversed(cells):
+                edges.insert(0, right)
+                right -= max(pen.width(v, 10, True) for v in values + [head]) + 8
+            return cells, edges, right - (x0 + 6) - 4
+
+        #  Full column heads only when the names still fit beside them: the
+        #  names are the answer, and "suspension br..." hides which bridge.
+        cells, edges, name_room = columns(False)
+        longest = max([pen.width(r["name"], 10, i == 0) for i, r in enumerate(rows)] + [0])
+        if name_room < longest:
+            cells, edges, name_room = columns(True)
+        y = top + 22
+        if note:
+            pen.text((x0 + 6, y), pen.fit(note, x1 - x0 - 12), C.UI_MID, 10)
+            y += 14
         for edge, (head, _) in zip(edges, cells):
             pen.text((edge, y), head, C.UI_MID, 10, anchor="ra")
         for i, row in enumerate(rows):
@@ -416,7 +486,7 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
             first = i == 0
             pen.text((x0 + 6, yy), pen.fit(row["name"], name_room, 10, first),
                      C.UI_ACCENT if first else C.UI_FG, 10, first)
-            colours = [C.UI_FG, C.UI_GOOD if row["memory"] > -0.05 else C.UI_MID] + \
+            colours = [C.UI_FG, C.UI_GOOD if row["memory"] > 0.005 else C.UI_MID] + \
                 [C.UI_GOOD] * (len(cells) - 3) + [C.UI_ACCENT if first else C.UI_FG]
             bolds = [False] * (len(cells) - 1) + [first]
             for edge, (_, values), colour, bold in zip(edges, cells, colours, bolds):
@@ -483,11 +553,12 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
             pen.gauge(x0 + 6, y + 34, x1 - x0 - 12, value, True, C.UI_GOOD if go else C.UI_ALERT,
                       mark=threshold)
             pen.text((x0 + 6, y + 48), pen.fit("HOLD below %.2f" % threshold, room), C.UI_MID, 10)
-            pen.text((x0 + 6, y + 70), pen.fit(a.get("answer") or "-", room, 12, True),
-                     C.UI_ACCENT if go else C.UI_MID, 12, True)
+            #  The answer wraps: one line cut "suspension bridge" mid-word.
+            y = pen.lines((x0 + 6, y + 70), a.get("answer") or "-", room,
+                          C.UI_ACCENT if go else C.UI_MID, 12, most=2, step=16, bold=True)
             if not go:
-                pen.text((x0 + 6, y + 86), "'not sure'", C.UI_MID, 10)
-            y += 104
+                pen.text((x0 + 6, y), "'not sure'", C.UI_MID, 10)
+            y += 18
         for why in a.get("reasons", []):
             for line in pen.wrap(why, room):
                 if y < bottom - 12:
@@ -518,6 +589,45 @@ def _draw_path(pen: _Pen, t: dict, width: int, h: int, reveal: float, n: int) ->
         x += w
 
 
+def _label_bands(pen: _Pen, t: dict, layout: StoreLayout, x0: int, rx: int, ry: int,
+                 active: bool) -> None:
+    """One label per group. The art, sketch and sound groups are a few pixels
+    tall -- their labels were drawn on top of each other -- so a label that
+    does not fit beside its band is pushed clear of its neighbours and tied
+    back to the band by a leader. Groups holding a recalled memory are lit:
+    a sound recalls into the bottom rows, and those must be named."""
+    lh = 26 if layout.rows * layout.cell_h >= 26 * len(layout.bands) else 14
+    top, bottom = ry, ry + layout.rows * layout.cell_h
+    rows_hit = set()
+    if active:
+        for r in t.get("recalled", []):
+            p = layout.position(r["index"])
+            if p is not None:
+                rows_hit.add(p[1] // layout.cell_h)
+    bands = []
+    for title, row, span, count in layout.bands:
+        by, bh = ry + row * layout.cell_h, span * layout.cell_h
+        lit = any(row <= q < row + span for q in rows_hit)
+        bands.append([title, count, by, bh, by if bh >= lh else by + bh / 2 - lh / 2, lit])
+    for i, b in enumerate(bands):
+        b[4] = max(b[4], top if i == 0 else bands[i - 1][4] + lh)
+    for i in range(len(bands) - 1, -1, -1):
+        b = bands[i]
+        b[4] = min(b[4], bottom - lh if i == len(bands) - 1 else bands[i + 1][4] - lh)
+    for title, count, by, bh, y, lit in bands:
+        colour = C.UI_ACCENT if lit else C.UI_EDGE_IDLE
+        pen.d.line((rx - 6, by, rx - 6, by + max(bh, 1) - 1), fill=_rgb(colour), width=2 if lit else 1)
+        if not by <= y + 6 <= by + bh:
+            pen.d.line((rx - 30, y + 6, rx - 8, by + bh / 2), fill=_rgb(colour))
+        if lh >= 26:
+            pen.text((x0 + 18, y), title, C.UI_ACCENT if lit else C.UI_FG, 10, True)
+            pen.text((x0 + 18, y + 13), "%s memories" % f"{count:,}", C.UI_MID, 10)
+        else:
+            pen.text((x0 + 18, y), pen.fit(title, rx - x0 - 100, 10, True),
+                     C.UI_ACCENT if lit else C.UI_FG, 10, True)
+            pen.text((rx - 34, y), f"{count:,}", C.UI_MID, 10, anchor="ra")
+
+
 def _draw_store(pen: _Pen, image, t: dict, layout: StoreLayout, x0: int, y0: int,
                 width: int, height: int, reveal: float, hover: int):
     from PIL import Image
@@ -545,11 +655,7 @@ def _draw_store(pen: _Pen, image, t: dict, layout: StoreLayout, x0: int, y0: int
     rx, ry = x0 + label_w, y0 + title_h
     raster = layout.raster(s, lo, hi)
     image.paste(Image.fromarray(raster), (rx, ry))
-    for title, row, span, count in layout.bands:
-        by = ry + row * layout.cell_h
-        pen.text((x0 + 18, by), title, C.UI_FG, 10, True)
-        pen.text((x0 + 18, by + 13), "%s memories" % f"{count:,}", C.UI_MID, 10)
-        pen.d.line((rx - 6, by, rx - 6, by + span * layout.cell_h - 1), fill=_rgb(C.UI_EDGE_IDLE))
+    _label_bands(pen, t, layout, x0, rx, ry, active)
     if active:
         for r in t.get("recalled", []):
             p = layout.position(r["index"])

@@ -5,10 +5,11 @@ inside it down to single weights.
     python -m v2b.dashboard                    open the window
     python -m v2b.dashboard --selftest         the engine, printed, no window
     python -m v2b.dashboard --snapshot x.png   open, run, screenshot every tab
+    python -m v2b.dashboard --model r11        open a tagged candidate model
 
     +-------------+--------------------------------------------+-------------+
-    |  INPUT      | ROUTING NETWORKS ACTIVITY WEIGHTS MEMORY   |  SYSTEM     |
-    |  FOCUS      |            RAG OVERLAY GUIDE               |  ANSWER     |
+    |  INPUT      | ROUTING BRAIN-3D NETWORKS ACTIVITY WEIGHTS |  SYSTEM     |
+    |  FOCUS      |         MEMORY RAG OVERLAY GUIDE           |  ANSWER     |
     |  (regions)  |                                            |  cortex /   |
     |  lesions    |          the chosen view                   |  memory /   |
     |             |                                            |  final      |
@@ -18,17 +19,21 @@ inside it down to single weights.
 
 THE VIEWS
   ROUTING   the graph, each arrow lit by what it carried on this pass
+  BRAIN 3D  the same graph where it sits in a real brain (brain3d.py): lobes,
+            relays and streams lit by this percept. Drag to turn, wheel to zoom.
+            A view only: it reads the percept and changes nothing.
   NETWORKS  every region as columns of circles (the v2 layer diagrams)
   ACTIVITY  the focused region's real activations: per-block maps, attention
             maps, and which neurons fired in every block
   WEIGHTS   every tensor in the focused region, as numbers: heatmap,
             histogram, statistics -- and weights x live input for the last
             percept. Zero a tensor and perceive again to see what it did.
-  MEMORY    what the hippocampus recalled, the pictures behind it, how the
-            vote moved the answer, and what the amygdala made of it
+  MEMORY    what the hippocampus recalled, the pictures behind it, the share
+            of the answer CA1's comparator gave memory, and what the amygdala
+            made of it
   RAG       the hippocampus as a network, every state and gate from POT to
             motor (ragview.py), above the whole store drawn as one layer of
-            ~219,000 units lit by this percept; hover any unit to see that
+            ~340,000 units lit by this percept; hover any unit to see that
             memory. Double-click the hippocampus, amygdala or database to open it.
   OVERLAY   where POT looked on the image or in the sound, pass by pass
   GUIDE     what this region is in a brain, what v2.B uses, where they differ
@@ -50,7 +55,7 @@ from pathlib import Path
 import numpy as np
 
 from v2b import config_v2b as C
-from v2b import guide, wiring
+from v2b import brain3d, circuits, guide, wiring
 
 #  Where each node sits in the routing view (fractions of the canvas) and its
 #  kind. The three relays are drawn inside one THALAMUS box; the hippocampus
@@ -76,7 +81,8 @@ TILES = ("pulvinar", "LGN", "MGN", "thalamus", "occipital", "ventral", "parietal
          "temporal", "dorsal", "STS", "POT", "frontal", "hippocampus", "amygdala")
 PER_PASS = ("dorsal", "STS", "POT", "frontal", "thalamus")
 LIVE_LOBES = ("occipital", "ventral", "parietal", "temporal")
-TABS = ("routing", "networks", "activity", "weights", "memory", "rag", "overlay", "guide")
+TABS = ("routing", "brain", "networks", "activity", "weights", "memory", "rag", "overlay", "guide")
+TAB_NAME = {"brain": "BRAIN 3D"}
 KIND_COLOUR = {"frozen": C.UI_COOL, "trained": C.UI_ACCENT, "memory": C.UI_GOOD,
                "input": C.UI_MID}
 
@@ -86,9 +92,17 @@ KIND_COLOUR = {"frozen": C.UI_COOL, "trained": C.UI_ACCENT, "memory": C.UI_GOOD,
 # ---------------------------------------------------------------------------
 
 
-#  --candidate: the model a training run wrote beside the deployed one, so the
-#  two can be tried on the same pictures before one is promoted.
-WHICH = {"checkpoint": C.CHECKPOINT, "bank": C.MEMORY_BANK}
+#  --model TAG / --candidate: a model a training run wrote beside the deployed
+#  one, so the two can be tried on the same pictures before one is promoted.
+WHICH = {"checkpoint": C.CHECKPOINT, "bank": C.MEMORY_BANK, "label": "deployed"}
+#  Recalled memories that have a picture to show (the rest are sounds).
+PICTURE_SOURCES = ("cifar", "tiny-", "inet-")
+
+
+def model_paths(tag: str):
+    """-> (checkpoint, memory bank) a `train --tag TAG` run wrote."""
+    return (C.CHECKPOINT.with_name("v2b_%s.pt" % tag),
+            C.MEMORY_BANK.with_name("v2b_memory_%s.npz" % tag))
 
 
 class Engine:
@@ -98,6 +112,8 @@ class Engine:
         self.lock = threading.Lock()
         self.watch = None            # (label, module) whose input/output to capture
         self.saved: dict = {}        # tensor name -> original values, while edited
+        self._pictures: dict = {}    # stored source -> pixels, for recalled pictures
+        self.resting = circuits.read(self.brain)      # BRAIN 3D's networks before any percept
 
     def roles(self) -> dict:
         b = self.brain
@@ -109,7 +125,9 @@ class Engine:
                 "temporal": "auditory cx, %s" % {"clap": "CLAP", "ast": "AST"}.get(
                     b.temporal.family, "Whisper"),
                 "dorsal": "where: V4 + depth",
-                "ventral": "V4 -> IT: what (blk %d-%d)" % (b.vision.split + 1, len(b.vision.blocks)),
+                #  Short enough for its ROUTING box: "V4 -> IT: what (blk 14-27)"
+                #  ran out of both sides whenever the stream was silent.
+                "ventral": "what: IT, blk %d-%d" % (b.vision.split + 1, len(b.vision.blocks)),
                 "STS": "sight + sound", "POT": "fuses streams",
                 "hippocampus": "RAG memory", "frontal": "%s text" % vision,
                 "amygdala": "learned value", "motor": "answer -> you"}
@@ -127,13 +145,35 @@ class Engine:
                         captured["output"] = output.detach().float()[0].reshape(-1, output.shape[-1]).mean(0).cpu().numpy()
                 handle = self.watch[1].register_forward_hook(hook)
             try:
-                thought = self.brain.perceive(image=image, audio=audio, video=video,
-                                              source=source)
+                with circuits.Probe(self.brain) as probe:
+                    thought = self.brain.perceive(image=image, audio=audio, video=video,
+                                                  source=source)
+                thought.circuits = circuits.read(self.brain, thought, probe)
             finally:
                 if handle is not None:
                     handle.remove()
             thought.watched = (self.watch[0], captured) if self.watch else None
-            return thought
+        #  The pictures behind the recalled memories, fetched here on the worker
+        #  thread: an ImageNet one is a parquet read, and the MEMORY tab redraws
+        #  on every pass of the replay.
+        thought.pictures = {source: self.picture(source)
+                            for _, _, source in thought.recalled[:C.UI_RECALLED_SHOWN]}
+        return thought
+
+    def picture(self, source: str):
+        """A stored memory's picture (None for a sound), cached."""
+        if source not in self._pictures:
+            from v2b import data
+            if len(self._pictures) > 512:
+                self._pictures.clear()
+            pixels = None
+            if str(source).startswith(PICTURE_SOURCES):
+                try:
+                    pixels = data.picture(source)
+                except Exception:                             # noqa: BLE001
+                    pixels = None
+            self._pictures[source] = pixels
+        return self._pictures[source]
 
     # -- weights ---------------------------------------------------------------
     def tensors(self, region: str) -> list:
@@ -174,6 +214,7 @@ def telemetry() -> dict:
         if torch.cuda.is_available():
             free, total = torch.cuda.mem_get_info()
             out["gpu"] = "%.1f/%.1f GB" % ((total - free) / 1e9, total / 1e9)
+            out["gpu_share"] = (total - free) / total
     except Exception:                                         # noqa: BLE001
         pass
     return out
@@ -202,6 +243,26 @@ def tensor_view(tensor, max_elements: int = 4_000_000):
         return t.float().cpu().numpy(), sampled
 
 
+#  SigLIP's tensor names are 30+ letters; the list showed them cut at 28,
+#  "block14.self_attn.k_proj.wei", so the end that tells them apart was lost.
+TENSOR_SHORT = (("text_model.", ""), ("vision_model.", ""), ("self_attn.", "attn."),
+                ("layer_norm", "ln"), ("layernorm", "ln"), ("encoder.layers.", "L"),
+                ("encoder.layer.", "L"), ("embeddings", "emb"), ("embedding", "emb"),
+                ("block", "b"))
+
+
+def _short_tensor(name: str, room: int = 26) -> str:
+    """A weight's name, abbreviated to fit the list: .weight -> .w, .bias -> .b."""
+    for long, short in TENSOR_SHORT:
+        name = name.replace(long, short)
+    if name.endswith(".weight"):
+        name = name[:-len("weight")] + "w"
+    elif name.endswith(".bias"):
+        name = name[:-len("bias")] + "b"
+    #  Still too long: keep the end, which is what tells tensors apart.
+    return name if len(name) <= room else "~" + name[-(room - 1):]
+
+
 # ---------------------------------------------------------------------------
 # Self-test
 # ---------------------------------------------------------------------------
@@ -217,6 +278,7 @@ def selftest() -> int:
     print("=" * 72)
     engine = Engine()
     brain = engine.brain
+    print("model   : %s (%s)" % (WHICH["label"], WHICH["checkpoint"].name))
     print("networks: %s" % "  ".join("%s=%s" % kv for kv in brain.models().items()))
     print("trained : %s%s" % (brain.trained, ("  [%s]" % brain.mismatch) if brain.mismatch else ""))
     print("memory  : %d consolidated, %d yours" % brain.hippocampus.size)
@@ -252,6 +314,49 @@ def selftest() -> int:
                 histogram(array, 200, 40)
         print("  %-12s %4d weight tensors, %12s numbers"
               % (region, len(tensors), f"{sum(t.numel() for _, t, _, _ in tensors):,}"))
+    from v2b import ragview
+    layout = ragview.StoreLayout(brain.hippocampus.bank_labels, brain.hippocampus.bank_sources,
+                                 brain.frontal.names)
+    for t in (thought, thought_s):
+        if not t.rag or "comparator" not in t.rag:
+            problems.append("no RAG trace")
+        ragview.render(t.rag, layout, 1200, 800)
+    print("  RAG tab: %s memories in %d groups; memory's share of the answer: %s"
+          % (f"{len(layout.labels):,}", len(layout.groups),
+             ", ".join("%.2f" % t.memory_weight for t in (thought, thought_s))))
+    if brain3d.njit is None:
+        problems.append("BRAIN 3D needs numba")
+    else:
+        view = brain3d.View(brain3d.Model())
+        _, ids = view.base(900, 600, -66, 14)
+        _, cut = view.base(900, 600, *brain3d.VIEWS["cut"], cut=-1)
+        drawn = {brain3d.REGIONS[i] for i in np.unique(np.concatenate([ids, cut]))}
+        problems += ["BRAIN 3D does not show %s" % n for n in brain3d.LABELLED if n not in drawn]
+        problems += ["BRAIN 3D has no fibre for %s" % n for n in wiring.NAMES
+                     if n not in view.model.curves]
+        print("  BRAIN 3D: %s triangles, %d regions in sight, %d fibres"
+              % (f"{len(view.model.cortex.faces) + len(view.model.deep.faces):,}", len(drawn - {"none"}),
+                 len(view.model.curves)))
+        for sense, t, silent in (("picture", thought, {"temporal", "MGN"}),
+                                 ("sound", thought_s, {"LGN", "pulvinar", "occipital", "ventral",
+                                                       "parietal", "dorsal"})):
+            shown = t.circuits[-1]
+            dark = {name for name, c in shown.items() if not c.live}
+            if dark != silent:
+                problems.append("lines, %s: silent %s, expected %s" % (sense, sorted(dark), sorted(silent)))
+            nets = brain3d.Net(view.model, shown, 1, {n: C.UI_FG for n in brain3d.LABELLED})
+            still, _ = view.lines(900, 600, -66, 14)
+            view.neurons(still, {1: nets, -1: brain3d.Net(view.model, shown, -1,
+                                                         {n: C.UI_FG for n in brain3d.LABELLED})}, -66, 14)
+        print("    lines: %d networks, %d real units and %d of their weights drawn a side"
+              % (len(shown), len(nets.at), len(nets.a)))
+        #  The recorder must not change the answer it records.
+        bare = brain.perceive(image=Image.fromarray(images[77]), source="cifar test")
+        gap = max(abs(p - dict(thought.top).get(n, 0.0)) for n, p in bare.top[:3]) if bare.top else 1.0
+        print("    answer with and without the recorder: %s / %s, probabilities within %.1e"
+              % (thought.answer, bare.answer, gap))
+        if bare.answer != thought.answer or gap > 1e-3:
+            problems.append("recording a percept changed its answer")
     missing = [n for n in wiring.NAMES if n not in thought.carried[-1]]
     if missing:
         problems.append("connections with no value: %s" % missing)
@@ -265,6 +370,8 @@ def selftest() -> int:
 
 
 class Console:
+    FOCUSABLE = FOCUS
+
     def __init__(self, root, snapshot: str | None = None):
         import tkinter as tk
 
@@ -297,9 +404,10 @@ class Console:
         self._rag_layout = None
         self._rag_animating = False
         self._thumbs: dict = {}
+        self.brain = brain3d.Tab(self)
 
         root.title("brain-ai  //  v2.B%s" % ("  //  CANDIDATE (%s)" % WHICH["checkpoint"].name
-                                              if WHICH["checkpoint"] != C.CHECKPOINT else ""))
+                                              if WHICH["label"] != "deployed" else ""))
         root.configure(bg=C.UI_BG)
         #  Fit the screen: at 820 px tall the feedback row sat behind the
         #  Windows taskbar on a 768 px display.
@@ -316,14 +424,17 @@ class Console:
         bottom.pack(side="bottom", fill="x")
         bottom.pack_propagate(False)
         self._build_output(bottom)
+        tk.Frame(root, bg=C.UI_EDGE_IDLE, height=1).pack(side="bottom", fill="x")
         upper = tk.Frame(root, bg=C.UI_BG)
         upper.pack(side="top", fill="both", expand=True)
         left = tk.Frame(upper, bg=C.UI_BG, width=250)
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
+        tk.Frame(upper, bg=C.UI_EDGE_IDLE, width=1).pack(side="left", fill="y")
         self._build_input(left)
         self.side = tk.Canvas(upper, bg=C.UI_BG, highlightthickness=0, width=300)
         self.side.pack(side="right", fill="y")
+        tk.Frame(upper, bg=C.UI_EDGE_IDLE, width=1).pack(side="right", fill="y")
         centre = tk.Frame(upper, bg=C.UI_BG)
         centre.pack(side="left", fill="both", expand=True)
         self._build_tabs(centre)
@@ -335,27 +446,42 @@ class Console:
         self.canvas.bind("<Double-Button-1>", self._open)
         self.canvas.bind("<Motion>", self._hover)
         self.canvas.bind("<Leave>", self._unhover)
+        self.canvas.bind("<B1-Motion>", lambda e: self.tab == "brain" and self.brain.drag(e))
+        self.canvas.bind("<ButtonRelease-1>",
+                         lambda e: self.tab == "brain" and self.brain.release(e))
+        self.canvas.bind("<MouseWheel>", lambda e: self.tab == "brain" and self.brain.wheel(e))
 
         threading.Thread(target=self._boot, daemon=True).start()
         root.after(C.UI_REFRESH_MS, self._tick)
 
     # -- widgets ---------------------------------------------------------------
     def _button(self, parent, text, command, colour=None, side=None, width=None):
+        """A flat button in a one-pixel edge that lights up under the mouse."""
         tk = self.tk
-        button = tk.Button(parent, text=text, command=command, bg=C.UI_PANEL,
-                           fg=colour or C.UI_FG, activebackground=C.UI_ACCENT_DIM,
+        edge = tk.Frame(parent, bg=C.UI_EDGE_IDLE)
+        button = tk.Button(edge, text=text, command=command, bg=C.UI_PANEL,
+                           fg=colour or C.UI_FG, activebackground=C.UI_EDGE_IDLE,
                            activeforeground=C.UI_FG, font=C.UI_FONT_SMALL, relief="flat",
-                           highlightthickness=1, highlightbackground=C.UI_EDGE_IDLE,
-                           width=width)
+                           borderwidth=0, highlightthickness=0, padx=8, pady=3, width=width,
+                           cursor="hand2")
+        button.pack(padx=1, pady=1, fill="both", expand=True)
+        glow = self._blend(C.UI_EDGE_IDLE, colour or C.UI_MID, 0.75)
+        button.bind("<Enter>", lambda e: edge.configure(bg=glow))
+        button.bind("<Leave>", lambda e: edge.configure(bg=C.UI_EDGE_IDLE))
         if side:
-            button.pack(side=side, padx=2, pady=2)
+            edge.pack(side=side, padx=3, pady=2)
         else:
-            button.pack(padx=12, pady=1, fill="x")
+            edge.pack(padx=12, pady=2, fill="x")
         return button
 
     def _title(self, parent, text):
-        self.tk.Label(parent, text=text, bg=C.UI_BG, fg=C.UI_ACCENT,
-                      font=C.UI_FONT_TITLE).pack(anchor="w", padx=12, pady=(10, 2))
+        """A section heading with a hairline running out to the edge."""
+        row = self.tk.Frame(parent, bg=C.UI_BG)
+        row.pack(fill="x", padx=12, pady=(10, 4))
+        self.tk.Label(row, text=text, bg=C.UI_BG, fg=C.UI_ACCENT, font=C.UI_FONT_TITLE,
+                      padx=0).pack(side="left")
+        self.tk.Frame(row, bg=C.UI_EDGE_IDLE, height=1).pack(side="left", fill="x", expand=True,
+                                                             padx=(10, 0))
 
     def _build_input(self, parent) -> None:
         tk = self.tk
@@ -370,15 +496,15 @@ class Console:
         self._button(parent, "replay the 3 passes", self._replay)
         self._title(parent, "FOCUS")
         self.focus_list = tk.Listbox(parent, bg=C.UI_PANEL, fg=C.UI_MID, font=C.UI_FONT_SMALL,
-                                     selectbackground=C.UI_ACCENT_DIM, selectforeground=C.UI_FG,
-                                     relief="flat", highlightthickness=1,
-                                     highlightbackground=C.UI_EDGE_IDLE, height=12,
+                                     selectbackground=C.UI_EDGE_IDLE, selectforeground=C.UI_ACCENT,
+                                     relief="flat", borderwidth=0, highlightthickness=1,
+                                     highlightbackground=C.UI_EDGE_IDLE, height=len(FOCUS),
                                      exportselection=False, activestyle="none")
         for region in FOCUS:
-            self.focus_list.insert("end", region)
+            self.focus_list.insert("end", "  " + region)
         self.focus_list.selection_set(FOCUS.index(self.focus))
         self.focus_list.bind("<<ListboxSelect>>", self._pick_focus)
-        self.focus_list.pack(padx=12, fill="x")
+        self.focus_list.pack(padx=12, pady=(0, 6), fill="x")
         self._button(parent, "lesions...", self._show_lesions, C.UI_MID)
 
     def _build_tabs(self, parent) -> None:
@@ -386,22 +512,51 @@ class Console:
         bar = tk.Frame(parent, bg=C.UI_BG)
         bar.pack(side="top", fill="x", pady=(6, 0))
         self.tab_buttons = {}
+        self.tab_marks = {}
         for tab in TABS:
-            self.tab_buttons[tab] = self._button(bar, tab.upper(), lambda t=tab: self._set_tab(t),
-                                                 side="left")
+            cell = tk.Frame(bar, bg=C.UI_BG)
+            cell.pack(side="left", padx=2)
+            button = tk.Button(cell, text=TAB_NAME.get(tab, tab.upper()),
+                               command=lambda t=tab: self._set_tab(t), bg=C.UI_BG, fg=C.UI_MID,
+                               activebackground=C.UI_BG, activeforeground=C.UI_FG,
+                               font=C.UI_FONT_SMALL, relief="flat", borderwidth=0,
+                               highlightthickness=0, padx=8, pady=4, cursor="hand2")
+            button.pack()
+            mark = tk.Frame(cell, bg=C.UI_BG, height=2)
+            mark.pack(fill="x")
+            button.bind("<Enter>", lambda e, b=button: b.configure(fg=C.UI_FG))
+            button.bind("<Leave>", lambda e: self._style_tabs())
+            self.tab_buttons[tab], self.tab_marks[tab] = button, mark
+        tk.Frame(parent, bg=C.UI_EDGE_IDLE, height=1).pack(side="top", fill="x")
+        bar.bind("<Configure>", lambda e: self._fit_tabs(e.width))
         self._style_tabs()
+
+    def _fit_tabs(self, width: int) -> None:
+        """Nine tabs in whatever width there is: at 1200 px wide the last two
+        were pushed out of the window."""
+        import tkinter.font as tkfont
+        text = "".join(TAB_NAME.get(tab, tab.upper()) for tab in TABS)
+        for font, pad in ((C.UI_FONT_SMALL, 8), (C.UI_FONT_SMALL, 4), (C.UI_FONT_TINY, 4),
+                          (C.UI_FONT_TINY, 1)):
+            #  2 px either side of each cell, and Tk's own 1-2 px in a button.
+            if tkfont.Font(font=font).measure(text) + len(TABS) * (2 * pad + 8) <= width:
+                break
+        if (font, pad) != getattr(self, "_tab_fit", None):
+            self._tab_fit = (font, pad)
+            for button in self.tab_buttons.values():
+                button.configure(font=font, padx=pad)
 
     def _style_tabs(self) -> None:
         for tab, button in self.tab_buttons.items():
-            button.configure(fg=C.UI_ACCENT if tab == self.tab else C.UI_MID,
-                             bg=C.UI_ACCENT_DIM if tab == self.tab else C.UI_PANEL)
+            button.configure(fg=C.UI_ACCENT if tab == self.tab else C.UI_MID)
+            self.tab_marks[tab].configure(bg=C.UI_ACCENT if tab == self.tab else C.UI_BG)
 
     def _build_weights_panel(self, parent) -> None:
         tk = self.tk
         tk.Label(parent, text="weight tensors in focus", bg=C.UI_BG, fg=C.UI_COOL,
                  font=C.UI_FONT_SMALL).pack(anchor="w", padx=4, pady=(4, 0))
         self.weight_box = tk.Listbox(parent, bg=C.UI_PANEL, fg=C.UI_MID, font=C.UI_FONT_TINY,
-                                     selectbackground=C.UI_ACCENT_DIM, selectforeground=C.UI_FG,
+                                     selectbackground=C.UI_EDGE_IDLE, selectforeground=C.UI_ACCENT,
                                      relief="flat", highlightthickness=1,
                                      highlightbackground=C.UI_EDGE_IDLE, exportselection=False,
                                      activestyle="none", width=38)
@@ -419,16 +574,32 @@ class Console:
 
     def _build_output(self, parent) -> None:
         tk = self.tk
-        tk.Label(parent, text="OUTPUT", bg=C.UI_BG, fg=C.UI_ACCENT,
-                 font=C.UI_FONT_TITLE).pack(anchor="w", padx=14, pady=(6, 0))
+        self._title(parent, "OUTPUT")
         #  Feedback row first, against the bottom edge, so a growing
         #  transcript can never push it out of the window.
         row = tk.Frame(parent, bg=C.UI_BG)
         row.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
-        self.transcript = tk.Text(parent, bg=C.UI_PANEL, fg=C.UI_FG, font=C.UI_FONT_SMALL,
+        #  The box is a whole number of lines tall, re-snapped whenever the
+        #  space it sits in changes. Stretched to fill that space, it showed
+        #  its oldest line cut in half once the transcript scrolled.
+        holder = tk.Frame(parent, bg=C.UI_BG)
+        holder.pack(padx=14, pady=4, fill="both", expand=True)
+        holder.pack_propagate(False)
+        self.transcript = tk.Text(holder, bg=C.UI_PANEL, fg=C.UI_FG, font=C.UI_FONT_SMALL,
                                   relief="flat", wrap="word", height=4, highlightthickness=1,
                                   highlightbackground=C.UI_EDGE_IDLE)
-        self.transcript.pack(padx=14, pady=4, fill="both", expand=True)
+        self.transcript.pack(fill="x", anchor="n")
+
+        def snap(event, box=self.transcript):
+            import tkinter.font as tkfont
+            line = max(tkfont.Font(font=C.UI_FONT_SMALL).metrics("linespace"), 1)
+            chrome = 2 * (int(box.cget("borderwidth")) + int(box.cget("highlightthickness"))
+                          + int(box.cget("pady")))
+            lines = max((event.height - chrome) // line, 1)
+            if int(box.cget("height")) != lines:
+                box.configure(height=lines)
+                box.see("end")
+        holder.bind("<Configure>", snap)
         for tag, colour in (("you", C.UI_COOL), ("brain", C.UI_ACCENT), ("note", C.UI_DIM),
                             ("good", C.UI_GOOD), ("bad", C.UI_ALERT)):
             self.transcript.tag_configure(tag, foreground=colour)
@@ -447,10 +618,13 @@ class Console:
         self._button(row, "TEACH", self._correct, side="left")
 
     def _write(self, tag: str, text: str) -> None:
-        self.transcript.configure(state="normal")
-        self.transcript.insert("end", text + "\n", tag)
-        self.transcript.see("end")
-        self.transcript.configure(state="disabled")
+        box = self.transcript
+        box.configure(state="normal")
+        #  Newline before, not after: a trailing empty line was the one see()
+        #  kept in view, costing the box one line of transcript.
+        box.insert("end", ("\n" if box.index("end-1c") != "1.0" else "") + text, tag)
+        box.see("end")
+        box.configure(state="disabled")
 
     # -- actions -----------------------------------------------------------------
     def _choose(self, kind: str) -> None:
@@ -550,9 +724,14 @@ class Console:
         chosen = self.focus_list.curselection()
         if chosen:
             self._set_focus(FOCUS[chosen[0]])
+            if self.tab == "brain":
+                self.brain.open(self.focus)
 
     def _click(self, event) -> str | None:
         """-> the region clicked, or None for empty canvas."""
+        if self.tab == "brain":              # a click there may be the start of a drag
+            self.brain.press(event)
+            return None
         if self.tab not in ("routing", "networks"):
             return None
         #  Smallest box first, so a relay wins over the THALAMUS box around it.
@@ -572,7 +751,12 @@ class Console:
         """Double-click opens a region up. A single click only focused it, and
         a region's inside -- per-block activity, attention, which neurons
         fired -- is drawn on other tabs, so clicking a lobe looked dead."""
-        if self.tab not in ("routing", "networks") or self._click(event) in (None, "store"):
+        if self.tab == "brain":
+            region = self.brain.region_at(event)
+            if not region:
+                return
+            self._set_focus(region if region in FOCUS else "overview")
+        elif self.tab not in ("routing", "networks") or self._click(event) in (None, "store"):
             return
         #  Memory regions have no per-block activity; their inside is the RAG
         #  path, every state and gate from POT to motor.
@@ -584,7 +768,7 @@ class Console:
         self.weight_list = [] if self.engine is None else self.engine.tensors(self.focus)
         for name, tensor, _, trainable in self.weight_list:
             self.weight_box.insert("end", "%s %s %s" % ("*" if trainable else " ",
-                                                         name[:28], tuple(tensor.shape)))
+                                                         _short_tensor(name), tuple(tensor.shape)))
         #  Open on the first real matrix: a 1-D norm vector says little.
         matrices = [i for i, (_, t, _, _) in enumerate(self.weight_list) if t.dim() >= 2]
         self.weight_index = matrices[0] if matrices else 0
@@ -735,10 +919,18 @@ class Console:
         from PIL import Image
         from v2b import data
         images, _, _ = data.cifar("test", per_class=1)
-        self._shots = [("image", "routing", "ventral"), ("image", "networks", "ventral"),
-                       ("image", "activity", "ventral"), ("image", "weights", "ventral"),
-                       ("image", "memory", "hippocampus"), ("image", "overlay", "POT"),
-                       ("image", "guide", "ventral"), ("sound", "activity", "temporal")]
+        self._shots = [("image", "routing", "ventral"), ("image", "brain", "ventral"),
+                       ("image", "networks", "ventral"),
+                       ("image", "activity", "ventral"), ("image", "activity", "hippocampus"),
+                       ("image", "weights", "ventral"), ("image", "memory", "hippocampus"),
+                       ("image", "rag", "hippocampus"), ("image", "overlay", "POT"),
+                       ("image", "guide", "ventral"), ("image", "activity", "occipital"),
+                       ("image", "activity", "parietal"), ("image", "activity", "amygdala"),
+                       ("image", "activity", "frontal"), ("sound", "routing", "temporal"),
+                       ("sound", "brain", "temporal"),
+                       ("sound", "networks", "temporal"), ("sound", "activity", "temporal"),
+                       ("sound", "memory", "hippocampus"), ("sound", "rag", "hippocampus"),
+                       ("sound", "overlay", "POT")]
         self._shot_images = [Image.fromarray(images[3])]
         self._perceive(image=self._shot_images[0], source="cifar test 3")
 
@@ -760,46 +952,86 @@ class Console:
         self.root.update()
         self._draw()
         self.root.update()
+        #  Grab once the screen has caught up: grabbed at once, every shot
+        #  showed the tab before it.
+        self.root.after(400, lambda: self._snapshot_grab(kind, tab, focus))
+
+    def _snapshot_grab(self, kind: str, tab: str, focus: str) -> None:
+        from PIL import ImageGrab
+        if tab == "brain" and self.brain.key is None and not self.brain.failed:
+            self.root.after(400, lambda: self._snapshot_grab(kind, tab, focus))
+            return                                # still shaping the brain
         x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
         w, h = self.root.winfo_width(), self.root.winfo_height()
         base = Path(self.snapshot)
         ImageGrab.grab(bbox=(x, y, x + w, y + h)).save(
-            base.with_name("%s_%s_%s%s" % (base.stem, tab, focus, base.suffix)))
+            base.with_name("%s_%s_%s_%s%s" % (base.stem, kind, tab, focus, base.suffix)))
         self.root.after(200, self._snapshot_next)
 
     # -- drawing -------------------------------------------------------------------------
-    def _draw(self) -> None:
+    def _draw(self, side: bool = True) -> None:
         canvas = self.canvas
         canvas.delete("all")
         width = max(canvas.winfo_width(), 300)
         height = max(canvas.winfo_height(), 300)
-        #  MEMORY and RAG only ever show the final pass; a pass counter there
-        #  read "PASS 1 / 3" over numbers from pass 3.
-        passes = ("" if self.thought is None
-                  else "   FINAL PASS" if self.tab in ("memory", "rag")
-                  else "   PASS %d / %d" % (self.frame + 1, C.FRONTAL_PASSES))
-        canvas.create_text(12, 14, anchor="w", fill=C.UI_ACCENT, font=C.UI_FONT_TITLE,
-                           text="%s%s%s" % (self.tab.upper(),
-                                            "" if self.tab in ("routing", "networks", "memory", "rag",
-                                                               "overlay")
-                                            else "  //  " + self.focus.upper(), passes))
-        canvas.create_text(width - 12, 14, anchor="e", fill=C.UI_MID, font=C.UI_FONT_SMALL,
-                           text=self.status.upper())
+        item = canvas.create_text(12, 16, anchor="w", fill=C.UI_ACCENT, font=C.UI_FONT_TITLE,
+                                  text=TAB_NAME.get(self.tab, self.tab.upper()))
+        x = canvas.bbox(item)[2] + 14
+        if self.tab in ("brain", "activity", "weights", "guide"):
+            item = canvas.create_text(x, 17, anchor="w", fill=C.UI_FG, font=C.UI_FONT_SMALL,
+                                      text=DISPLAY.get(self.focus, self.focus).lower()
+                                      if self.focus in DISPLAY else self.focus)
+            x = canvas.bbox(item)[2] + 18
+        if self.thought is not None:
+            #  MEMORY and RAG only ever show the final pass; a pass counter
+            #  there read "PASS 1 / 3" over numbers from pass 3.
+            final = self.tab in ("memory", "rag")
+            for k in range(C.FRONTAL_PASSES):
+                on = final or k <= self.frame
+                canvas.create_rectangle(x, 14, x + 14, 18, outline="",
+                                        fill=C.UI_ACCENT if on else C.UI_EDGE_IDLE)
+                x += 18
+            item = canvas.create_text(x + 4, 17, anchor="w", fill=C.UI_MID, font=C.UI_FONT_TINY,
+                                      text="final pass" if final else "pass %d of %d"
+                                      % (self.frame + 1, C.FRONTAL_PASSES))
+            x = canvas.bbox(item)[2] + 14
+        item = canvas.create_text(width - 12, 17, anchor="e", fill=C.UI_MID, font=C.UI_FONT_SMALL,
+                                  text=self.status)
+        if canvas.bbox(item)[0] < x:                 # no room for it beside the title
+            canvas.delete(item)
+        #  Views that start right under the title get a little air above them.
+        drop = 8 if self.tab in ("networks", "activity", "weights") else 0
+        header = canvas.find_all()
         try:
-            getattr(self, "_draw_" + self.tab)(width, height)
+            getattr(self, "_draw_" + self.tab)(width, height - drop)
         except Exception as failure:                          # noqa: BLE001
             canvas.create_text(width / 2, height / 2, fill=C.UI_ALERT, font=C.UI_FONT_SMALL,
                                text="could not draw %s: %s" % (self.tab, failure))
-        self._draw_side()
+        if drop:
+            for item in set(canvas.find_all()) - set(header):
+                canvas.move(item, 0, drop)
+            if self.tab == "networks":
+                self._boxes = {n: (a, b + drop, c, d + drop) for n, (a, b, c, d) in self._boxes.items()}
+        if side:
+            self._draw_side()
 
     def _image(self, key, image, x, y, anchor="nw"):
         from PIL import ImageTk
         photo = ImageTk.PhotoImage(image)
         self._photos[key] = photo                 # Tk keeps no reference of its own
-        self.canvas.create_image(x, y, image=photo, anchor=anchor)
+        return self.canvas.create_image(x, y, image=photo, anchor=anchor)
 
     def _label(self, x, y, text, colour=C.UI_COOL, font=C.UI_FONT_SMALL, anchor="sw"):
         self.canvas.create_text(x, y, anchor=anchor, fill=colour, font=font, text=text)
+
+    def _text_px(self, letters: int) -> int:
+        """Pixels `letters` characters take in the tiny (monospace) font."""
+        import tkinter.font as tkfont
+        return tkfont.Font(font=C.UI_FONT_TINY).measure("m" * letters)
+
+    def _line_px(self) -> int:
+        import tkinter.font as tkfont
+        return tkfont.Font(font=C.UI_FONT_TINY).metrics("linespace")
 
     def _need_thought(self, width, height) -> bool:
         if self.thought is None:
@@ -818,7 +1050,7 @@ class Console:
         self._peaks[name] = peak
         return value / peak if peak > 1e-9 else 0.0
 
-    # ---- ROUTING
+    # ---- what a node says, on ROUTING and BRAIN 3D
     def _node_note(self, name: str) -> str:
         t = self.thought
         if name == "store" and self.engine is not None:
@@ -860,10 +1092,46 @@ class Console:
             return 1.0 if g["LGN"] > 0 else 0.0
         if name == "temporal":
             return 1.0 if g["MGN"] > 0 else 0.0
+        #  These two are silent when nothing feeds them. The dorsal stream was
+        #  drawn lit for a sound, while NETWORKS showed it silent.
+        if name == "dorsal":
+            return 1.0 if g["LGN"] > 0 or g["pulvinar"] > 0 else 0.0
+        if name == "STS":
+            return 1.0 if g["LGN"] > 0 or g["MGN"] > 0 else 0.0
         if name in ("hippocampus", "amygdala", "motor", "store"):
             return 1.0 if last else 0.2
         return 1.0
 
+    # ---- BRAIN 3D
+    def kind_colour(self, name: str) -> str:
+        return KIND_COLOUR[NODES.get(name, (0, 0, "trained"))[2]]
+
+    def brain_note(self, name: str) -> str:
+        return "3 relays + TRN" if name == "thalamus" else self._node_note(name)
+
+    def _draw_brain(self, width: int, height: int) -> None:
+        self.brain.draw(width, height)
+        hint = ("drag to turn, wheel to zoom, double-click a region to open it" if self.brain.mode == "surface" else
+                "click empty space to fly back out" if self.brain.opened else
+                "click a region to fly into its network")
+        self._legend(width, height, hint, (("no network here", C.UI_DIM),))
+
+    def _legend(self, width: int, height: int, hint: str, extra=()) -> None:
+        canvas, x = self.canvas, 12
+        for text, colour in (("frozen, pretrained", C.UI_COOL), ("small, trained", C.UI_ACCENT),
+                             ("memory / value", C.UI_GOOD), ("cut", C.UI_ALERT)) + tuple(extra):
+            if x + 13 + self._text_px(len(text)) > width:
+                break
+            canvas.create_rectangle(x, height - 14, x + 8, height - 6, outline="", fill=colour)
+            item = canvas.create_text(x + 13, height - 10, anchor="w", text=text,
+                                      fill=C.UI_MID, font=C.UI_FONT_TINY)
+            x = canvas.bbox(item)[2] + 16
+        #  The hint gives way on a narrow window rather than run into the legend.
+        if x + self._text_px(len(hint)) < width - 12:
+            canvas.create_text(width - 12, height - 10, anchor="e", fill=C.UI_DIM,
+                               font=C.UI_FONT_TINY, text=hint)
+
+    # ---- ROUTING
     def _draw_routing(self, width: int, height: int) -> None:
         canvas = self.canvas
         top, bottom = 36, height - 24
@@ -875,16 +1143,18 @@ class Console:
             carried["query"] = carried["recall"] = 1.0
         cut = self.engine.brain.wiring.cut if self.engine else set()
 
+        wires, plates = [], []
+
         def line(name, points, level, dashed=False, colour=None):
             if name in cut:
-                colour, w, dashed = C.UI_ALERT, 1, True
+                colour, w, dashed = C.UI_ALERT, 1.2, True
             elif level > 0:
-                colour = colour or self._blend(C.UI_EDGE_IDLE, C.UI_ACCENT, 0.3 + 0.7 * level)
-                w = 1 + round(2 * level)
+                colour = colour or self._blend(C.UI_EDGE_IDLE, C.UI_ACCENT, 0.35 + 0.65 * level)
+                w = 1.1 + 1.1 * level
             else:
-                colour, w = C.UI_EDGE_IDLE, 1
-            canvas.create_line(*points, fill=colour, width=w, arrow="last",
-                               dash=(4, 3) if dashed else None)
+                colour, w = C.UI_EDGE_IDLE, 1.0
+            #  Lit wires are laid over silent ones, whatever order they come in.
+            wires.append((level if name not in cut else 2, points, colour, w, dashed))
 
         def down(a, b, dx=0, dx2=None):
             (ax_, ay_), (bx_, by_) = at[a], at[b]
@@ -893,9 +1163,9 @@ class Console:
         # -- the THALAMUS: one box around its three relays -----------------
         (ux, uy), (gx, _) = at["pulvinar"], at["MGN"]
         th = (ux - bw / 2 - 12, uy - bh / 2 - 20, gx + bw / 2 + 12, uy + bh / 2 + 8)
-        canvas.create_rectangle(*th, outline=C.UI_ACCENT, dash=(3, 3),
-                                width=2 if self.focus == "thalamus" else 1)
-        canvas.create_text(th[0] + 8, th[1] + 9, anchor="w", text="THALAMUS",
+        plates.append((th, C.UI_PANEL, C.UI_ACCENT if self.focus == "thalamus" else C.UI_ACCENT_DIM,
+                       1.6 if self.focus == "thalamus" else 1.0, None))
+        canvas.create_text(th[0] + 10, th[1] + 9, anchor="w", text="THALAMUS",
                            fill=C.UI_ACCENT, font=C.UI_FONT_LABEL)
 
         for nucleus in ("pulvinar", "LGN", "MGN"):
@@ -957,29 +1227,23 @@ class Console:
         for name, (x, y) in at.items():
             kind = NODES[name][2]
             live = self._node_live(name)
-            fill = self._blend(C.UI_PANEL, C.UI_ACCENT_DIM, 0.8 * live) if self.thought else C.UI_PANEL
+            colour = KIND_COLOUR[kind]
             box = (x - bw / 2, y - bh / 2, x + bw / 2, y + bh / 2)
             focused = name == self.focus or (name == "store" and self.focus == "hippocampus")
-            canvas.create_rectangle(*box, outline=KIND_COLOUR[kind], fill=fill,
-                                    width=2 if focused else 1)
-            canvas.create_text(x, y - 10, text=DISPLAY.get(name, name), fill=C.UI_FG,
-                               font=C.UI_FONT_LABEL)
+            #  Lit: a faint wash of its own colour and a full bar at the left.
+            plates.append((box, self._blend(C.UI_PANEL, colour, 0.13 * live),
+                           colour if focused else self._blend(C.UI_EDGE_IDLE, colour, 0.25 + 0.35 * live),
+                           1.8 if focused else 1.0, self._blend(C.UI_EDGE_IDLE, colour, 0.35 + 0.65 * live)))
+            canvas.create_text(x, y - 10, text=DISPLAY.get(name, name), font=C.UI_FONT_LABEL,
+                               fill=C.UI_FG if live > 0 or self.thought is None else C.UI_MID)
             canvas.create_text(x, y + 9, text=self._node_note(name), fill=C.UI_MID,
                                font=C.UI_FONT_TINY)
             self._boxes[name] = box
-        lx = 12
-        for text, colour in (("frozen, pretrained", C.UI_COOL), ("small, trained", C.UI_ACCENT),
-                             ("memory / value", C.UI_GOOD), ("cut", C.UI_ALERT)):
-            canvas.create_rectangle(lx, height - 15, lx + 10, height - 5, outline=colour)
-            item = canvas.create_text(lx + 14, height - 10, anchor="w", text=text,
-                                      fill=C.UI_MID, font=C.UI_FONT_TINY)
-            lx = canvas.bbox(item)[2] + 16
-        canvas.create_line(lx, height - 10, lx + 24, height - 10, fill=C.UI_MID, dash=(4, 3))
-        canvas.create_text(lx + 30, height - 10, anchor="w", text="feedback",
-                           fill=C.UI_MID, font=C.UI_FONT_TINY)
-        canvas.create_text(width - 10, height - 10, anchor="e", fill=C.UI_DIM,
-                           font=C.UI_FONT_TINY,
-                           text="click a region to focus it -- double-click to open it up")
+        from v2b.drawing import board
+        wires.sort(key=lambda wire: wire[0])
+        canvas.tag_lower(self._image("board", board(width, height, [w[1:] for w in wires], plates),
+                                     0, 0))
+        self._legend(width, height, "click a region to focus it, double-click to open it up")
 
     # ---- NETWORKS
     def _columns(self, node: str):
@@ -1046,32 +1310,58 @@ class Console:
             self._image("act_lead", heatmap(live.extra["spectrogram"][::-1], lead, lead, signed=False),
                         x0, top + 16)
             self._label(x0, top + 14, "spectrogram")
-        cell = int(min((width - lead - 40) / per_row - 8, (height * 0.42) / (rows * (2 if live.attention else 1)) - 18))
+        #  Tiles per row chosen for the biggest tile that fits, not a fixed 6:
+        #  ventral's 14 blocks at 6 a row came out 36 px wide, and their
+        #  "blk 14  8%" captions ran into each other.
+        gap, caption_h = 8, self._line_px() + 4
+        sections = 2 if live.attention else 1
+        best = (0, 1, blocks)
+        for per_row in range(1, blocks + 1):
+            rows = -(-blocks // per_row)
+            fit = int(min((width - lead - 40) / per_row - gap,
+                          (height * 0.42) / (rows * sections) - caption_h))
+            if fit > best[0]:
+                best = (fit, per_row, rows)
+        cell, per_row, rows = best
         cell = max(cell, 24)
+        pitch = cell + caption_h
         gx = x0 + lead + 16
         y = top + 16
         self._label(gx, top + 2, "per block: how strongly each %s is represented"
                     % ("patch" if focus != "temporal" else "frequency x time patch"), C.UI_MID,
                     C.UI_FONT_TINY)
+        names = live.extra.get("map_labels") or []
         for i, grid in enumerate(live.blocks):
-            cx = gx + (i % per_row) * (cell + 8)
-            cy = y + (i // per_row) * (cell + 18)
+            cx = gx + (i % per_row) * (cell + gap)
+            cy = y + (i // per_row) * pitch
             self._image("act_b%d" % i, heatmap(grid, cell, cell, signed=False), cx, cy)
-            names = live.extra.get("map_labels") or []
-            caption = (names[i] if i < len(names) else
-                       "blk %d  %.0f%%" % (first + i, 100 * live.firing[i])
-                       if i < len(live.firing) else "blk %d" % (first + i))
-            self._label(cx, cy + cell + 12, caption, C.UI_MID, C.UI_FONT_TINY)
-        y += rows * (cell + 18) + 6
+            if i < len(names):
+                options = [names[i]]
+            elif i < len(live.firing):
+                share = 100 * live.firing[i]
+                options = ["blk %d %.0f%%" % (first + i, share), "%d %.0f%%" % (first + i, share),
+                           "%d" % (first + i)]
+            else:
+                options = ["blk %d" % (first + i), "%d" % (first + i)]
+            #  The longest caption that fits under its own tile.
+            caption = next((o for o in options if self._text_px(len(o)) <= cell + gap - 2),
+                           options[-1])
+            #  Hung from the tile's bottom edge ("nw"): anchored at its baseline,
+            #  a 125%-scaled caption sat over the bottom of the tile.
+            self._label(cx, cy + cell + 2, caption, C.UI_MID, C.UI_FONT_TINY, anchor="nw")
+        y += rows * pitch + 6
         if live.attention:
             self._label(gx, y + 10, "per block: where attention went (heads averaged)",
                         C.UI_MID, C.UI_FONT_TINY)
             y += 14
             for i, grid in enumerate(live.attention):
-                cx = gx + (i % per_row) * (cell + 8)
-                cy = y + (i // per_row) * (cell + 18)
+                cx = gx + (i % per_row) * (cell + gap)
+                cy = y + (i // per_row) * pitch
                 self._image("act_a%d" % i, heatmap(grid, cell, cell, signed=False), cx, cy)
-            y += rows * (cell + 18)
+            y += rows * pitch
+        #  Never above the lead picture's bottom edge: a lobe with few, small
+        #  tiles would otherwise draw its neuron raster over the picture.
+        y = max(y, top + 16 + lead)
         rh = max(height - y - 30, 40)
         self._label(x0, y + 12, "NEURONS: one row per block, one column per group of MLP "
                                 "neurons; amber = firing, blue = suppressed", C.UI_MID, C.UI_FONT_TINY)
@@ -1120,21 +1410,32 @@ class Console:
         from v2b.drawing import heat_overlay
         t, canvas = self.thought, self.canvas
 
+        #  Offsets from the font, not fixed pixels: at 125% scaling an 18-letter
+        #  name is ~150 px, and ran under bars that started at 130.
+        row_h = self._line_px() + 2
+
         def bars(items, bx, by, bw, title, colour=C.UI_ACCENT):
+            #  The name column as wide as the longest name (18 to 22 letters):
+            #  at a fixed 18 the comparator's inputs read "memory backs corte".
+            letters = min(max([len(str(n)) for n, _ in items] + [18]), 22)
+            name_w = self._text_px(letters) + 12
             self._label(bx, by, title, C.UI_COOL, C.UI_FONT_TINY)
             peak = max([abs(v) for _, v in items] + [1e-9])
             for i, (name, value) in enumerate(items):
-                yy = by + 14 + i * 14
+                yy = by + row_h + i * row_h
                 canvas.create_text(bx, yy, anchor="w", fill=C.UI_FG, font=C.UI_FONT_TINY,
-                                   text=str(name)[:18])
-                canvas.create_rectangle(bx + 130, yy - 4, bx + 130 + (bw - 180) * abs(value) / peak,
+                                   text=str(name)[:letters])
+                room = max(bw - name_w - self._text_px(7), 10)
+                canvas.create_rectangle(bx + name_w, yy - 4, bx + name_w + room * abs(value) / peak,
                                         yy + 4, fill=colour, outline="")
-                canvas.create_text(bx + bw - 44, yy, anchor="w", fill=C.UI_MID,
+                canvas.create_text(bx + bw, yy, anchor="e", fill=C.UI_MID,
                                    font=C.UI_FONT_TINY, text="%.3f" % value)
 
         if focus == "frontal":
+            #  30 px between passes: at 10, "0.002" ran on into the next pass's
+            #  "suspension bridge" and read as one line.
             for k in range(C.FRONTAL_PASSES):
-                bars(t.per_pass[k], x + k * w / 3, y + 14, w / 3 - 10,
+                bars(t.per_pass[k], x + k * w / 3, y + 14, w / 3 - 30,
                      "pass %d: top guesses" % (k + 1),
                      C.UI_ACCENT if k == self.frame else C.UI_ACCENT_DIM)
         elif focus in ("pulvinar", "LGN", "MGN", "thalamus"):
@@ -1153,8 +1454,14 @@ class Console:
                  "what the amygdala reads -> P(answer is good); below %.2f it says 'not sure'"
                  % C.ABSTAIN_BELOW)
         elif focus == "hippocampus":
-            bars([(r[1], r[0]) for r in t.recalled[:12]], x, y + 14, w * 0.6,
+            bars([(r[1], r[0]) for r in t.recalled[:12]], x, y + 14, w * 0.48,
                  "recalled (similarity in entorhinal key space) -- MEMORY tab shows the pictures")
+            comparator = (t.rag or {}).get("comparator")
+            if comparator:
+                bars(list(comparator["inputs"].items()) + [("MEMORY SHARE", t.memory_weight)],
+                     x + w * 0.52, y + 14, w * 0.48,
+                     "CA1 comparator: what it reads -> memory's share of the answer",
+                     C.UI_GOOD)
 
     # ---- WEIGHTS
     def _draw_weights(self, width: int, height: int) -> None:
@@ -1213,21 +1520,32 @@ class Console:
         if not self._need_thought(width, height):
             return
         from PIL import Image
-        from v2b import data
         t, canvas = self.thought, self.canvas
         top = 40
         col = (width - 40) / 3
         for i, (title, items) in enumerate((("CORTEX alone", t.cortex_top),
                                             ("MEMORY alone (CA1 vote)", t.memory_top),
-                                            ("FINAL = cortex + %.2f x %.2f x memory"
-                                             % (t.trust, t.familiarity), t.top))):
+                                            ("FINAL = %.2f x cortex + %.2f x memory"
+                                             % (1 - t.memory_weight, t.memory_weight), t.top))):
             x = 12 + i * (col + 8)
             self._label(x, top + 14, title)
-            for j, (name, p) in enumerate(items[:5]):
+            name_w = self._text_px(18) + 10
+            shown = items[:5]
+            if i == 1:
+                #  Only names the recalled memories voted for: CA1's vote is
+                #  exactly 0 elsewhere, and its top 5 padded with whatever came
+                #  first in the vocabulary ("baby", "apple" under a bridge).
+                shown = [(n, p) for n, p in shown if p > 5e-4]
+                if len(shown) < 5:
+                    canvas.create_text(x, top + 30 + len(shown) * 15, anchor="w", fill=C.UI_DIM,
+                                       font=C.UI_FONT_TINY, text="no other name got a vote"
+                                       if shown else "nothing recalled")
+            for j, (name, p) in enumerate(shown):
                 yy = top + 30 + j * 15
                 canvas.create_text(x, yy, anchor="w", fill=C.UI_FG, font=C.UI_FONT_TINY,
                                    text=name[:18])
-                canvas.create_rectangle(x + 120, yy - 4, x + 120 + (col - 170) * p, yy + 4,
+                canvas.create_rectangle(x + name_w, yy - 4,
+                                        x + name_w + max(col - name_w - 50, 10) * p, yy + 4,
                                         fill=C.UI_ACCENT, outline="")
                 canvas.create_text(x + col - 44, yy, anchor="w", fill=C.UI_MID,
                                    font=C.UI_FONT_TINY, text="%.0f%%" % (100 * p))
@@ -1249,12 +1567,13 @@ class Console:
         self._label(12, y + 12, "RAG DATABASE -- the hippocampus's store", C.UI_GOOD, C.UI_FONT_LABEL)
         lines = [
             "%s entries:" % f"{db['total']:,}"] + ["   " + part for part in db["parts"]] + [
-            "each: one %d-number POT vector + its label" % hippo.embed,
-            "search: %d-number entorhinal keys, faiss exact inner product, %d nearest"
-            % (C.KEY_DIM, C.MEMORY_K),
-            "readout: CA1 sharpness %.1f, trust %.3f"
-            % (float(self.engine.brain.ca1.sharpness.detach()), t.trust),
-            "files: checkpoints/v2b_memory.npz (store) + v2b/memory/episodes.json (yours)"]
+            "each: its %d-number entorhinal key (of POT's vector) + its label" % C.KEY_DIM,
+            "search: exact cosine with every stored key, on the %s, %d nearest"
+            % ("GPU" if self.engine.brain.device.type == "cuda" else "CPU", C.MEMORY_K),
+            "readout: CA1 vote, sharpness %.1f; comparator gave memory %.0f%% of this answer"
+            % (float(self.engine.brain.ca1.sharpness.detach()), 100 * t.memory_weight),
+            "files: checkpoints/%s (store) + v2b/memory/episodes.json (yours)"
+            % WHICH["bank"].name]
         for i, text in enumerate(lines):
             self._label(20, y + 28 + 14 * i, text, C.UI_FG, C.UI_FONT_TINY)
         #  Episodes to the right when there is room, otherwise underneath.
@@ -1277,53 +1596,67 @@ class Console:
                 "   <- matches this input (sim %.2f)" % matching[e.id] if hit else ""),
                 C.UI_GOOD if hit else C.UI_MID, C.UI_FONT_TINY)
         y += 28 + 14 * (max(len(lines), 4) if ex > 12 else 4) + 6
-        self._label(12, y + 12, "RECALLED FOR THIS INPUT -- the %d nearest entries.  CA1 familiarity "
+        self._label(12, y + 12, "RECALLED FOR THIS INPUT -- the %d nearest entries (green bar, %%: "
+                    "share of CA1's vote).  CA1 familiarity "
                     "%.2f: %s" % (len(t.recalled), t.familiarity,
-                                  "seen things like this, memory votes" if t.familiarity >= 0.5 else
-                                  "NOVEL -- nothing stored is really like this, so memory barely votes"))
+                                  "seen things like this" if t.familiarity >= 0.5 else
+                                  "NOVEL -- nothing stored is really like this"))
         size = int(min((width - 24) / 8 - 8, (height - y - 60) / 2 - 30))
         size = max(size, 40)
-        for i, (sim, label, weight, what) in enumerate(t.recalled[:16]):
+        pictures = getattr(t, "pictures", {})
+        shares = {r["index"]: r["strength"] for r in (t.rag or {}).get("recalled", [])}
+        indices = [r["index"] for r in (t.rag or {}).get("recalled", [])]
+        for i, (sim, label, source) in enumerate(t.recalled[:16]):
             cx = 12 + (i % 8) * (size + 8)
             cy = y + 20 + (i // 8) * (size + 34)
-            kind, ref = what
-            picture = None
-            if kind == "bank" and str(ref).startswith(("cifar", "tiny-", "inet-")):
-                pixels = data.picture(ref)
-                if pixels is not None:
-                    picture = Image.fromarray(pixels).resize((size, size), Image.NEAREST)
-            if picture is not None:
-                self._image("mem_%d" % i, picture, cx, cy)
+            pixels = pictures.get(source)
+            if pixels is not None:
+                picture = Image.fromarray(pixels).convert("RGB")
+                side = min(picture.size)
+                picture = picture.crop(((picture.width - side) // 2, (picture.height - side) // 2,
+                                        (picture.width + side) // 2, (picture.height + side) // 2))
+                self._image("mem_%d" % i, picture.resize((size, size), Image.LANCZOS), cx, cy)
             else:
+                from v2b import ragview
                 canvas.create_rectangle(cx, cy, cx + size, cy + size, outline=C.UI_EDGE_IDLE,
                                         fill=C.UI_PANEL)
-                canvas.create_text(cx + size / 2, cy + size / 2, fill=C.UI_MID, font=C.UI_FONT_TINY,
-                                   text="sound" if kind == "bank" else "yours")
-            if kind == "episode":
-                canvas.create_rectangle(cx, cy, cx + size, cy + size, outline=C.UI_GOOD, width=2)
+                canvas.create_text(cx + size / 2, cy + size / 2 - 7, fill=C.UI_MID,
+                                   font=C.UI_FONT_TINY,
+                                   text="sound" if not str(source).startswith(PICTURE_SOURCES)
+                                   else "picture")
+                #  Its dataset by name ("AudioSet"), not the raw source prefix,
+                #  which read "asetu" for AudioSet's unbalanced half.
+                where = ragview.group_of(source).replace(" sounds", "").replace(" pictures", "")
+                canvas.create_text(cx + size / 2, cy + size / 2 + 7, fill=C.UI_DIM,
+                                   font=C.UI_FONT_TINY, text=where[:14])
+            #  Its share of CA1's vote, as a bar along the picture's bottom edge.
+            share = shares.get(indices[i]) if i < len(indices) else None
+            if share is not None:
+                peak = max(shares.values())
+                canvas.create_rectangle(cx, cy + size - 4, cx + size * share / max(peak, 1e-9),
+                                        cy + size, fill=C.UI_GOOD, outline="")
             canvas.create_text(cx, cy + size + 8, anchor="w", fill=C.UI_FG, font=C.UI_FONT_TINY,
                                text=label[:12])
             canvas.create_text(cx, cy + size + 21, anchor="w", fill=C.UI_MID, font=C.UI_FONT_TINY,
-                               text="sim %.2f%s" % (sim, "  x%.0f" % weight if weight != 1 else ""))
+                               text="sim %.2f%s" % (sim, "  %.0f%%" % (100 * share)
+                                                    if share is not None else ""))
 
     def _database_summary(self) -> dict:
-        """What the RAG database holds, counted once from its own records."""
+        """What the RAG database holds, counted once from its own records: one
+        line per source (every stored memory is a training example)."""
+        from v2b import ragview
         hippo = self.engine.brain.hippocampus
         key = (len(hippo.bank_labels), len(hippo.kept))
         if getattr(self, "_db_key", None) != key:
-            sources = np.array([s.split(":")[0] for s in hippo.bank_sources])                 if hippo.bank_sources else np.array([])
-            trained = hippo.bank_trained if len(hippo.bank_trained) == len(sources)                 else np.ones(len(sources), bool)
-            images = ((np.char.startswith(sources.astype(str), "cifar")
-                       | np.char.startswith(sources.astype(str), "tiny")
-                       | np.char.startswith(sources.astype(str), "inet")) if len(sources) else sources)
-            parts = []
-            for label, mask in (("images cortex trained on", images & trained),
-                                ("sounds cortex trained on", ~images & trained),
-                                ("images it never trained on", images & ~trained),
-                                ("sounds it never trained on", ~images & ~trained)):
-                if len(sources) and mask.sum():
-                    parts.append("%s %s" % (f"{int(mask.sum()):,}", label))
-            self._db = {"total": len(sources), "parts": parts or ["empty -- run train"]}
+            groups: dict = {}
+            for source in hippo.bank_sources:
+                title = ragview.group_of(source)
+                groups[title] = groups.get(title, 0) + 1
+            parts = ["%s %s" % (f"{groups[title]:,}", title)
+                     for _, title in ragview.GROUPS if title in groups]
+            parts += ["%s %s" % (f"{n:,}", title) for title, n in groups.items()
+                      if title not in {t for _, t in ragview.GROUPS}]
+            self._db = {"total": len(hippo.bank_labels), "parts": parts or ["empty -- run train"]}
             self._db_key = key
         return self._db
 
@@ -1356,6 +1689,8 @@ class Console:
         return np.asarray(sim, np.float32) if sim is not None and len(sim) else None
 
     def _hover(self, event) -> None:
+        if self.tab == "brain":
+            self.brain.move(event)
         if self.tab != "rag" or self._rag_origin is None or self._rag_layout is None:
             return
         ox, oy = self._rag_origin
@@ -1366,8 +1701,8 @@ class Console:
             self._dirty = True                # redrawn on the next tick: 10 per second at most
 
     def _unhover(self, event=None) -> None:
-        if self._rag_hover != -1:
-            self._rag_hover = -1
+        if self._rag_hover != -1 or self.brain.hover:
+            self._rag_hover, self.brain.hover = -1, ""
             self._dirty = True
 
     def _draw_rag_tip(self, width: int, height: int, trace) -> None:
@@ -1377,13 +1712,11 @@ class Console:
         hippo = self.engine.brain.hippocampus
         if i < 0 or i >= len(hippo.bank_labels):
             return
-        from v2b import data
         names = self.engine.brain.frontal.names
         label = int(hippo.bank_labels[i])
         source = hippo.bank_sources[i] if i < len(hippo.bank_sources) else ""
         lines = ["memory #%s   %s" % (f"{i:,}", names[label] if label < len(names) else "?"),
-                 "from %s%s" % (source, "" if hippo.bank_trained[i]
-                                else "  (stored, never trained on)")]
+                 "from %s" % source]
         sim = self._rag_similarity()
         if sim is not None and trace:
             rank = int((sim > sim[i]).sum()) + 1
@@ -1397,9 +1730,7 @@ class Console:
         if i not in self._thumbs:
             if len(self._thumbs) > 64:
                 self._thumbs.clear()
-            self._thumbs[i] = (data.picture(source)
-                               if source.startswith(("cifar", "tiny-", "inet-"))
-                               else None)
+            self._thumbs[i] = self.engine.picture(source)
         pixels = self._thumbs[i]
         size = 72 if pixels is not None else 0
         box_w, box_h = 360 + size, max(18 + 15 * len(lines), size + 12)
@@ -1504,10 +1835,10 @@ class Console:
             return "\n".join("pass %d guesses: %s" % (k + 1, ", ".join(
                 "%s %.0f%%" % (n, 100 * p) for n, p in g)) for k, g in enumerate(t.per_pass))
         if f == "hippocampus":
-            return ("recalled %d memories; memory alone says %s; CA1 trust %.3f; "
-                    "your episodes matching: %d" % (
-                        len(t.recalled), t.memory_top[0][0] if t.memory_top else "-",
-                        t.trust, len(t.tags)))
+            return ("recalled %d memories; memory alone says %s; CA1's comparator gave "
+                    "memory %.0f%% of the answer; familiarity %.2f; your episodes matching: %d"
+                    % (len(t.recalled), t.memory_top[0][0] if t.memory_top else "-",
+                       100 * t.memory_weight, t.familiarity, len(t.tags)))
         if f == "amygdala":
             return "value %.2f (P answer is good) -> %s\nreads: %s" % (
                 t.value, "not sure" if t.abstained else "answers",
@@ -1526,13 +1857,15 @@ class Console:
         side = self.side
         side.delete("all")
         width = max(side.winfo_width(), 160)
-        cursor = 18
+        cursor = 26
 
         def title(text, colour=C.UI_ACCENT):
             nonlocal cursor
-            side.create_text(12, cursor, anchor="w", fill=colour,
-                             font=C.UI_FONT_TITLE if colour == C.UI_ACCENT else C.UI_FONT_SMALL,
-                             text=text)
+            item = side.create_text(14, cursor, anchor="w", fill=colour,
+                                    font=C.UI_FONT_TITLE if colour == C.UI_ACCENT else C.UI_FONT_SMALL,
+                                    text=text)
+            side.create_line(side.bbox(item)[2] + 10, cursor + 1, width - 12, cursor + 1,
+                             fill=C.UI_EDGE_IDLE)
             cursor += 20
 
         def row(label, value, colour=C.UI_FG):
@@ -1542,20 +1875,29 @@ class Console:
                              text=str(value)[:26])
             cursor += 15
 
+        def meter(label, value, share):
+            """A row over a thin gauge; orange only when it is nearly full."""
+            nonlocal cursor
+            row(label, value)
+            side.create_line(16, cursor - 5, width - 12, cursor - 5, fill=C.UI_EDGE_IDLE, width=2)
+            side.create_line(16, cursor - 5, 16 + (width - 28) * min(max(share, 0.0), 1.0), cursor - 5,
+                             fill=C.UI_ACCENT if share > 0.9 else C.UI_COOL, width=2)
+            cursor += 6
+
         def bar(label, value):
             nonlocal cursor
             side.create_text(16, cursor, anchor="w", fill=C.UI_FG, font=C.UI_FONT_TINY,
                              text=label[:20])
-            side.create_rectangle(width - 84, cursor - 4, width - 14, cursor + 4,
-                                  outline=C.UI_EDGE_IDLE)
-            side.create_rectangle(width - 84, cursor - 4, width - 84 + 70 * value, cursor + 4,
+            side.create_rectangle(width - 84, cursor - 2, width - 12, cursor + 3,
+                                  fill=C.UI_EDGE_IDLE, outline="")
+            side.create_rectangle(width - 84, cursor - 2, width - 84 + 72 * value, cursor + 3,
                                   fill=C.UI_ACCENT, outline="")
             cursor += 15
 
         title("SYSTEM")
-        row("cpu", "%.0f%%" % self._tele["cpu"])
-        row("ram", "%.0f%%" % self._tele["ram"])
-        row("gpu memory", self._tele["gpu"])
+        meter("cpu", "%.0f%%" % self._tele["cpu"], self._tele["cpu"] / 100)
+        meter("ram", "%.0f%%" % self._tele["ram"], self._tele["ram"] / 100)
+        meter("gpu memory", self._tele["gpu"], self._tele.get("gpu_share", 0.0))
         if self.engine is not None:
             bank, mine = self.engine.brain.hippocampus.size
             row("memories", "%s + %d yours" % (f"{bank:,}", mine))
@@ -1563,30 +1905,30 @@ class Console:
                 row("weights zeroed", len(self.engine.saved), C.UI_ALERT)
             if self.engine.brain.wiring.cut:
                 row("connections cut", len(self.engine.brain.wiring.cut), C.UI_ALERT)
-        cursor += 6
+        cursor += 10
         t = self.thought
         if t is None:
             return
         title("ANSWER", C.UI_COOL)
         row("motor says", ("not sure: " if t.abstained else "") + (t.answer or "-"),
             C.UI_ALERT if t.abstained else C.UI_ACCENT)
-        row("amygdala -> motor", "%s  confidence %.2f" % (t.decision, t.value),
+        row("amygdala", "%s  %.2f" % (t.decision, t.value),
             C.UI_ALERT if t.abstained else C.UI_GOOD)
         for name, p in t.top[:5]:
             bar(name, p)
-        cursor += 6
+        cursor += 10
         title("cortex / memory / final", C.UI_COOL)
         for label, items in (("cortex", t.cortex_top), ("memory", t.memory_top), ("final", t.top)):
             if items:
                 row(label, "%s %.0f%%" % (items[0][0][:16], 100 * items[0][1]))
-        row("CA1 trust", "%.2f" % t.trust)
+        row("CA1 memory share", "%.0f%%" % (100 * t.memory_weight))
         row("familiarity", "%.2f %s" % (t.familiarity, "familiar" if t.familiarity >= 0.5 else "novel"),
             C.UI_GOOD if t.familiarity >= 0.5 else C.UI_ALERT)
-        cursor += 6
+        cursor += 10
         title("thalamic gains, pass %d" % (self.frame + 1), C.UI_COOL)
         for name, gain in t.gains[self.frame].items():
             row(name, "%.3f" % gain if gain > 0 else "silent")
-        cursor += 6
+        cursor += 10
         title("this percept", C.UI_COOL)
         row("senses", "+".join(t.modalities))
         row("elapsed", "%.0f ms" % t.elapsed_ms)
@@ -1608,12 +1950,21 @@ def main() -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--snapshot", help="screenshot every view to <name>_<view>.png, then exit")
+    parser.add_argument("--model", metavar="TAG",
+                        help="open checkpoints/v2b_TAG.pt (+ its memory), as `train --tag TAG` "
+                             "wrote it, instead of the deployed v2b.pt")
     parser.add_argument("--candidate", action="store_true",
-                        help="load checkpoints/v2b_candidate.pt (+ its memory) instead of v2b.pt")
+                        help="the same as --model candidate")
     args = parser.parse_args()
-    if args.candidate:
-        WHICH["checkpoint"] = C.CHECKPOINT.with_name("v2b_candidate.pt")
-        WHICH["bank"] = C.MEMORY_BANK.with_name("v2b_memory_candidate.npz")
+    tag = args.model or ("candidate" if args.candidate else "")
+    if tag:
+        WHICH["checkpoint"], WHICH["bank"] = model_paths(tag)
+        WHICH["label"] = tag
+        missing = [p.name for p in (WHICH["checkpoint"], WHICH["bank"]) if not p.exists()]
+        if missing:
+            print("no model '%s': %s not in %s" % (tag, " and ".join(missing),
+                                                    WHICH["checkpoint"].parent))
+            return 2
     if args.selftest:
         return selftest()
     import tkinter as tk
@@ -1624,6 +1975,14 @@ def main() -> int:
         pass
     root = tk.Tk()
     Console(root, snapshot=args.snapshot)
+    #  It opened behind the terminal (once found minimised), so the command
+    #  seemed to do nothing. Raise it once; topmost is released straight away
+    #  -- except while --snapshot runs, whose screen grabs must see it.
+    root.lift()
+    root.attributes("-topmost", True)
+    if not args.snapshot:
+        root.after(500, lambda: root.attributes("-topmost", False))
+    root.focus_force()
     root.mainloop()
     return 0
 

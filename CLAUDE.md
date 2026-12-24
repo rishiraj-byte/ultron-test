@@ -24,18 +24,23 @@ nothing outside its own directory. Keep it that way.
 open-weight networks placed by anatomy (SigLIP 2 So400m vision split occipital /
 ventral stream, Depth Anything V2 Small as parietal, LAION CLAP as temporal with
 an arcuate path to frontal, SigLIP 2 text as frontal with 1,629 names), a 3.30M
-trained circuit, a hippocampus with a RAG database and a familiarity gate, an
-amygdala that gates motor (GO / HOLD + confidence), no language model. Image,
-audio and video only -- no text input. Deployed: round 9 (8 epochs). Trained on
+trained circuit, a hippocampus whose CA1 comparator sets memory's share of each
+answer (RAG), an amygdala that gates motor (GO / HOLD + confidence), no language
+model. Image, audio and video only -- no text input. Deployed: round 9's cortex
+with the comparator (`r9rag`, 2026-12-11; round 9's own files, kept as
+`*_round9`, need the code before that change). Trained on
 281,155 pictures (CIFAR-100, Tiny-ImageNet, 782 ImageNet classes as 144 photos
 each, ImageNet-R art/toys, ImageNet-Sketch) and 58,209 sounds (ESC-50, AudioSet,
 FSD50K; VGGSound is encoded but off -- it hurt every sound test), with label
-smoothing + feature dropout. Test: CIFAR-100 91.4%, Tiny-ImageNet 88.4%,
-ImageNet photos 86.4%, ImageNet-R 94.7%, Sketch 75.5%, ESC-50 89.5%, AudioSet
-35.9%, FSD50K 65.9%; never-trained classes 73.3% (untrained 79.5%, falling every
-round -- the open regression). Train with `--candidate` so a
-run never overwrites the deployed model. `python -m v2b.train --watch` shows training live; `--refit`
-redoes everything after the cortex. Checks: `python -m v2b.verify_v2b` (42).
+smoothing + feature dropout. Test: CIFAR-100 91.4%, Tiny-ImageNet 88.5%,
+ImageNet photos 86.5%, ImageNet-R 94.6%, Sketch 75.4%, ESC-50 89.2%, AudioSet
+35.8%, FSD50K 65.7%; never-trained classes 75.9% (untrained 79.5% -- the open
+regression). Memory gets 62% of the answer on validation, 4% when the class is
+missing from the store. Round 12 (`--model r12`, 40% more data) tied it on
+validation and lost 2.2 points on never-trained classes, so it is not deployed.
+Train with `--tag NAME` so a
+run never overwrites the deployed model; `dashboard --model NAME` opens it. `python -m v2b.train --watch` shows training live; `--refit`
+redoes everything after the cortex. Checks: `python -m v2b.verify_v2b` (43).
 See `v2b/README.md`.
 
 ## Before you change anything

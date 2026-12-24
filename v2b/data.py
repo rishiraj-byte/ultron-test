@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import collections
 import csv
+import json
 import os
 import pickle
 import warnings
@@ -327,10 +328,15 @@ def fetch_imagenet(log=print, more: bool | str = False) -> None:
             % (ours, table.num_rows, len(set(table.column("label").to_pylist())), out))
 
 
+def _inet_file(split: str) -> Path:
+    """Round 12's two files sit on C: (see ROUND12_DIR), the rest in INET_DIR."""
+    return (C.ROUND12_DIR if split in ("more3", "sketch2") else C.INET_DIR) / ("%s.parquet" % split)
+
+
 def _inet_table(split: str):
     import pyarrow.parquet as pq
     if split not in _INET:
-        _INET[split] = pq.read_table(C.INET_DIR / ("%s.parquet" % split))
+        _INET[split] = pq.read_table(_inet_file(split))
     return _INET[split]
 
 
@@ -595,6 +601,96 @@ def renditions(source: str, part: str, seed: int = C.SEED):
     return vocab, ["inet-%s:%d" % (source, i) for i in keep]
 
 
+# ---------------------------------------------------------------------------
+# Round 12: what the PC picked (v2b/pc_side/pc_fetch.py)
+# ---------------------------------------------------------------------------
+
+ROUND12 = {"inet_more3": "more3", "sketch2_train": "sketch2"}     # split -> its file
+
+
+def round12_pictures(part: str):
+    """part "inet_more3" | "sketch2_train" -> (vocabulary indices, ids)."""
+    names, inet = image_vocabulary(), imagenet_names()
+    skip = _inet_excluded() if part == "inet_more3" else _rendition_excluded()
+    labels = _inet_table(ROUND12[part]).column("label").to_numpy()
+    keep = [i for i in range(len(labels)) if int(labels[i]) not in skip]
+    vocab = np.asarray([names.index(inet[int(labels[i])]) for i in keep], np.int64)
+    return vocab, ["inet-%s:%d" % (ROUND12[part], i) for i in keep]
+
+
+def pick_round12_sounds(table, counts: dict, used_videos: set, seed: int = C.SEED) -> list[tuple]:
+    """[(id, name index)]: the clips of the PC's labels.parquet to train on.
+
+    Rarest names first: a name at 5 clips needs its 6th more than one at 600
+    needs its 601st, so if SOUND3_MAX bites it is the common names that wait.
+    Never a catch-all, never a video already behind any of our AudioSet clips.
+    """
+    slot, nodes = _sound_slot(), _ontology()[0]
+    broad = {slot[n] for n in C.SOUND_BROAD + ("speech", "music", "silence", "noise") if n in slot}
+    by_name: dict = {}
+    for name, row, path, labels in zip(*(table.column(c).to_pylist()
+                                         for c in ("file", "row", "path", "label"))):
+        yt = path.rsplit("/", 1)[-1][1:].rsplit(".", 1)[0]
+        if yt in used_videos:
+            continue
+        s = one_name([nodes[k]["id"] for k in labels])
+        if s is not None and s not in broad:
+            by_name.setdefault(s, []).append((_held_out(yt, seed), "asetu:%s:%d:%s" % (name, row, yt), yt))
+    ranked, taken = [], set()
+    for s, clips in by_name.items():
+        have = counts.get(s, 0)
+        for k, (_, source, yt) in enumerate(sorted(clips)[:max(0, C.SOUND3_UPTO - have)]):
+            if yt not in taken:                   # one clip per video
+                taken.add(yt)
+                ranked.append((have + k, source, s))
+    ranked.sort()
+    return [(source, s) for _, source, s in ranked[:C.SOUND3_MAX]]
+
+
+def round12_sounds():
+    """-> (vocabulary indices, ids), in clips.parquet's row order."""
+    picked = json.loads((C.ROUND12_DIR / "picked.json").read_text())
+    return np.asarray([s for _, s in picked], np.int64), [source for source, _ in picked]
+
+
+def round12_waves(start: int, stop: int) -> list[np.ndarray]:
+    """Rows start..stop of clips.parquet as float32 mono at AUDIO_SAMPLE_RATE."""
+    import io
+    import pyarrow.parquet as pq
+    import soundfile
+    from v2b.senses import _resample
+    if "round12" not in _SND:
+        handle = pq.ParquetFile(C.ROUND12_DIR / "clips.parquet")
+        starts = np.cumsum([0] + [handle.metadata.row_group(g).num_rows
+                                  for g in range(handle.num_row_groups)])
+        _SND["round12"] = (handle, starts, {})
+    handle, starts, cache = _SND["round12"]
+    out = []
+    for row in range(start, stop):
+        group = int(np.searchsorted(starts, row, "right") - 1)
+        if group not in cache:
+            cache.clear()
+            cache[group] = handle.read_row_group(group, columns=["opus"]).column("opus")
+        wave, rate = soundfile.read(io.BytesIO(cache[group][row - int(starts[group])].as_py()),
+                                    dtype="float32")
+        if wave.ndim > 1:
+            wave = wave.mean(axis=1)
+        out.append(_resample(np.asarray(wave[:int(C.SOUND_SECONDS * rate)], np.float32),
+                             int(rate), C.AUDIO_SAMPLE_RATE))
+    return out
+
+
+def round12_stamp(part: str) -> str:
+    """What a round-12 split was encoded from. "" while its file is not here."""
+    import hashlib
+    path = (C.ROUND12_DIR / "picked.json" if part == "r12_train" else _inet_file(ROUND12[part]))
+    if not path.exists():
+        return ""
+    rules = str((C.SOUND_RULES, sorted(C.SOUND_SYNONYMS.items()), C.SOUND_SECONDS)
+                if part == "r12_train" else (sorted(_inet_excluded()), sorted(_rendition_excluded())))
+    return hashlib.sha1(("%s|%s|%d" % (part, rules, path.stat().st_size)).encode()).hexdigest()[:16]
+
+
 def renditions_stamp() -> str:
     import hashlib
     parts = [str(sorted(_rendition_excluded())), str((C.SKETCH_PER_CLASS, C.REND_TEST_SHARE, C.SEED)),
@@ -633,7 +729,7 @@ def _inet_row(split: str, index: int) -> bytes:
     table is ~0.6 GB, and loading it on a hover froze the UI (as Tiny's did)."""
     import pyarrow.parquet as pq
     if split not in _INET_FILES:
-        handle = pq.ParquetFile(C.INET_DIR / ("%s.parquet" % split))
+        handle = pq.ParquetFile(_inet_file(split))
         starts = np.cumsum([0] + [handle.metadata.row_group(g).num_rows
                                   for g in range(handle.num_row_groups)])
         _INET_FILES[split] = (handle, starts)

@@ -93,11 +93,16 @@ def _resample(wave: np.ndarray, rate: int, target: int) -> np.ndarray:
     return np.interp(wanted, source, wave).astype(np.float32)
 
 
-def _ffmpeg_audio(path) -> np.ndarray:
+def _ffmpeg_audio(path, seconds: float | None = None) -> np.ndarray:
     import imageio_ffmpeg
+    #  `seconds` stops ffmpeg early. A video's whole soundtrack at 48 kHz
+    #  float32 is 11.5 MB a minute, held twice (pipe + copy); a long screen
+    #  recording ran Windows out of memory (error 1455, 1 Dec) for audio the
+    #  auditory lobe then cut to its first AUDIO_MAX_SECONDS anyway.
+    limit = ["-t", str(seconds)] if seconds else []
     done = subprocess.run(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-loglevel", "error",
-         "-i", str(path), "-vn", "-ac", "1", "-ar", str(C.AUDIO_SAMPLE_RATE),
+         "-i", str(path), *limit, "-vn", "-ac", "1", "-ar", str(C.AUDIO_SAMPLE_RATE),
          "-f", "f32le", "-"], capture_output=True, timeout=120)
     if done.returncode != 0:
         raise RuntimeError("ffmpeg could not decode %s" % Path(path).name)
@@ -135,7 +140,7 @@ def read_video(path) -> tuple[list, np.ndarray | None]:
             frames.append(Image.fromarray(frame[:, :, ::-1].copy()))
     capture.release()
     try:
-        sound = _ffmpeg_audio(path)
+        sound = _ffmpeg_audio(path, seconds=C.AUDIO_MAX_SECONDS)
         sound = sound if sound.size > C.AUDIO_SAMPLE_RATE // 10 else None
     except Exception:                                         # noqa: BLE001
         sound = None                                          # silent clip

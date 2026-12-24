@@ -7,6 +7,11 @@ train.py -- train v2.B's small parts. The pretrained networks never change.
     python -m v2b.train --cut "frontal->POT"  a variant trained WITHOUT a
                                               connection -- the honest way to
                                               measure what it contributes
+    python -m v2b.train --refit --from round10 --tag r10rag
+                                              keep the cortex in
+                                              v2b_cortex_best_round10.pt, redo
+                                              every stage after it, write
+                                              v2b_r10rag.pt (deployed untouched)
 
 FOUR STAGES
 
@@ -15,14 +20,15 @@ FOUR STAGES
               time, so running them every epoch would redo identical work.
   2. CORTEX   thalamic relays + TRN feedback, dorsal, STS, POT. Cross-entropy
               on frontal's scores after every pass (the last counts most).
-  3. MEMORY   the hippocampus. Its store is every TRAINING example's POT
-              vector. The entorhinal projection and CA1's sharpness are
+  3. MEMORY   the hippocampus. Its store is one entorhinal key per TRAINING
+              example. The entorhinal projection and CA1's sharpness are
               trained leave-one-out: each training item must be recognised by
               its neighbours with itself removed -- exactly the situation a
-              new input is in. Then CA1's trust (how much frontal weighs
-              memory against cortex) is fitted on the VALIDATION set, because
-              on training data cortex is overconfident and memory would look
-              useless.
+              new input is in. Then CA1's comparator (how much of each answer
+              comes from memory) is fitted on the VALIDATION set, because on
+              training data cortex is overconfident and memory would look
+              useless -- with a fifth of the validation classes also replayed
+              against a store that holds none of them.
   4. VALUE    the amygdala, on the validation set: predict whether the answer
               v2.B is about to give is correct.
 
@@ -53,6 +59,7 @@ TINY_SPLITS = ("tiny_train", "tiny_val", "tiny_test")   # Tiny-ImageNet slices
 INET_SPLITS = ("inet_train", "inet_val", "inet_test")   # ImageNet photos
 REND_SPLITS = ("imr_train", "imr_test", "sketch_train", "sketch_test")   # renditions
 SOUND_SPLITS = ("snd_train", "snd_val", "snd_atest", "snd_ftest")   # AudioSet + FSD50K
+ROUND12_SPLITS = (("img", "inet_more3"), ("img", "sketch2_train"), ("aud", "r12_train"))
 LIVE = C.ROOT / "results" / "v2b_live.jsonl"
 _last_emit = [0.0]
 
@@ -86,6 +93,8 @@ def _fields(dims: Dims) -> tuple[dict, dict]:
 
 
 def _path(name: str):
+    if name.startswith(C.ROUND12_ON_C):          # no room for these on D:
+        return C.ROUND12_DIR / "cache" / name
     return C.CACHE_DIR / name
 
 
@@ -138,6 +147,11 @@ def _round5_ready() -> None:
             and not _path("aud_vgg_train.labels.npy").exists()):
         raise SystemExit("VGGSOUND_NAMES is set but VGGSound is not fetched -- run "
                          "data.fetch_vggsound() or set it to {}")
+    if C.TRAIN_ON_ROUND12:
+        missing = [p for _, p in ROUND12_SPLITS if not data.round12_stamp(p)]
+        if missing:
+            raise SystemExit("TRAIN_ON_ROUND12 is set but %s has not come from the PC -- run "
+                             "python -m v2b.pc_side.sync or set it to False" % ", ".join(missing))
     free = shutil.disk_usage(C.CACHE_DIR).free / 1e9
     if free < C.DISK_HEADROOM_GB:
         raise SystemExit("only %.1f GB free on the cache drive; need %.1f GB of headroom"
@@ -191,6 +205,11 @@ def _complete() -> bool:
                 return False
     if data.have_imagenette():
         need.append(("img", "open"))
+    if C.TRAIN_ON_ROUND12:
+        for kind, part in ROUND12_SPLITS:
+            need.append((kind, part))
+            if listed.get("stamp_%s_%s" % (kind, part)) != data.round12_stamp(part):
+                return False
     return all(_path("%s_%s.labels.npy" % (k, p)).exists() for k, p in need)
 
 
@@ -487,6 +506,9 @@ def encode(fresh: bool = False) -> dict:
             _save_sources(sources)
         data._INET.clear()
 
+    if C.TRAIN_ON_ROUND12:
+        encode_round12(brain, sources, image_fields, audio_fields)
+
     #  MIRRORED COPIES: ImageNet-R and ImageNet-Sketch hold left-right flipped
     #  copies of one picture (a broom, a liner, one frog filed as "bullfrog" in
     #  one copy and "tailed frog" in the other), at identity cosine 0.965-0.970
@@ -528,6 +550,46 @@ def encode(fresh: bool = False) -> dict:
     data._TINY.clear()
     torch.cuda.empty_cache()
     return manifest
+
+
+def encode_round12(brain, sources: dict, image_fields: dict, audio_fields: dict,
+                   only: tuple = ()) -> None:
+    """The PC's picks through the lobes, one split at a time, each stamped when
+    it is whole -- so a split can be encoded as soon as it arrives (sync.py)
+    while the PC is still fetching the next."""
+    for kind, part in ROUND12_SPLITS:
+        stamp, key = data.round12_stamp(part), "%s_%s" % (kind, part)
+        if (only and part not in only) or not stamp:
+            continue
+        if sources.get("stamp_" + key) == stamp and _path(key + ".labels.npy").exists():
+            continue
+        labels, src = data.round12_sounds() if kind == "aud" else data.round12_pictures(part)
+        n, started = len(labels), time.time()
+        _path(key + ".labels.npy").parent.mkdir(parents=True, exist_ok=True)
+        if kind == "aud":
+            out = {k: _memmap("%s.%s" % (key, k), shape, n, "w+") for k, shape in audio_fields.items()}
+        else:
+            out = _image_out(part, n, image_fields)
+        step = 16 if kind == "aud" else C.ENCODE_BATCH
+        for start in range(0, n, step):
+            stop = min(start + step, n)
+            if kind == "aud":
+                seen = brain.hear(data.round12_waves(start, stop))
+            else:
+                pixels = data.inet_pixels(src[start:stop])
+                seen = brain.see(senses.retina(torch.from_numpy(pixels).to(brain.device)))
+            for k in out:
+                out[k][start:stop] = seen[k].cpu().numpy()
+            print("\r  round 12 %-13s %d/%d  %.0fs" % (part, stop, n, time.time() - started),
+                  end="", flush=True)
+            emit({"stage": "encode", "split": "round 12 " + part.replace("_", " "), "done": stop,
+                  "total": n}, every=1.0)
+        print()
+        _settle(out)
+        _memmap(key + ".labels", (), n, "w+")[:] = labels
+        sources[key], sources["stamp_" + key] = src, stamp
+        _save_sources(sources)
+        data._INET.clear()
 
 
 class _Q8:
@@ -928,6 +990,19 @@ def train_cortex(cortex, words, caches, device, epochs, names=None, watch=None) 
             out = cortex(f, words)
             loss = sum(wt * F.cross_entropy(p.logits, y, label_smoothing=C.LABEL_SMOOTHING)
                        for wt, p in zip(weights, out.passes)) / weights.sum()
+            if C.ZERO_SHOT_KEEP:
+                #  Pictures come first in the batch. Their identity vectors are
+                #  never dropped, so the teacher is exactly the untrained answer.
+                pics, t = len(y1), C.ZERO_SHOT_T
+                with torch.no_grad():
+                    teacher = (cortex.scale * F.normalize(f.identity[:pics], dim=-1)
+                               @ words.T / t).softmax(-1)
+                held = (zip(weights, out.passes) if C.ZERO_SHOT_EVERY_PASS
+                        else [(weights[-1], out.passes[-1])])
+                kl = [(wt, F.kl_div((p.logits[:pics] / t).log_softmax(-1), teacher,
+                                    reduction="batchmean")) for wt, p in held]
+                loss = loss + C.ZERO_SHOT_KEEP * t * t * (
+                    sum(wt * d for wt, d in kl) / sum(wt for wt, _ in kl))
             optimiser.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(cortex.parameters(), 1.0)
@@ -970,15 +1045,30 @@ def train_cortex(cortex, words, caches, device, epochs, names=None, watch=None) 
 # ---------------------------------------------------------------------------
 
 
-def _recall(entorhinal, ca1, bank, bank_labels, queries, vocab, exclude_self=False):
-    """Differentiable recall: queries (N,E) against the bank (M,E) -> memory logp."""
-    keys = entorhinal(bank)
-    q = entorhinal(queries)
-    sim = q @ keys.T
-    if exclude_self:
-        sim = sim - 10.0 * torch.eye(len(q), len(keys), device=sim.device)
-    top, index = sim.topk(C.MEMORY_K, dim=-1)
-    return ca1.vote(top, bank_labels[index], torch.ones_like(top), vocab), top[:, 0]
+@torch.no_grad()
+def keys_of(entorhinal, vectors: torch.Tensor, rows: int = 65536) -> torch.Tensor:
+    """Entorhinal keys for many POT vectors, in chunks."""
+    device = next(entorhinal.parameters()).device
+    return torch.cat([entorhinal(vectors[i:i + rows].to(device))
+                      for i in range(0, len(vectors), rows)])
+
+
+@torch.no_grad()
+def recall(ca1, keys, labels, query_keys, vocab, hide=None):
+    """Exact recall for a batch of query keys -> (memory probabilities N,V,
+    similarities of the k recalled N,k). `hide` (bool over the vocabulary)
+    makes every memory of those classes invisible -- the store as it would be
+    had they never been stored."""
+    rows = max(64, min(1024, 2 * C.MEMORY_SIM_BUDGET // len(keys)))
+    memory, similar = [], []
+    for start in range(0, len(query_keys), rows):
+        sim = query_keys[start:start + rows] @ keys.T
+        if hide is not None:
+            sim = sim.masked_fill(hide[labels][None], -10.0)
+        top, index = sim.topk(C.MEMORY_K, dim=-1)
+        memory.append(ca1.vote(top, labels[index], vocab))
+        similar.append(top)
+    return torch.cat(memory), torch.cat(similar)
 
 
 def train_memory(entorhinal, ca1, bank, bank_labels, vocab, device):
@@ -1003,8 +1093,8 @@ def train_memory(entorhinal, ca1, bank, bank_labels, vocab, device):
             sim = sim.index_put((torch.arange(len(idx), device=device), idx),
                                 torch.tensor(-10.0, device=device), accumulate=True)
             top, index = sim.topk(C.MEMORY_K, dim=-1)
-            logp = ca1.vote(top, bank_labels[index], torch.ones_like(top), vocab)
-            loss = F.nll_loss(logp, bank_labels[idx])
+            votes = ca1.vote(top, bank_labels[index], vocab)
+            loss = F.nll_loss((votes + C.MEMORY_FLOOR).log(), bank_labels[idx])
             optimiser.zero_grad()
             loss.backward()
             optimiser.step()
@@ -1024,14 +1114,46 @@ def set_familiarity(ca1, closest: torch.Tensor) -> None:
         ca1.familiar_width.fill_(width)
 
 
-def fit_trust(ca1, cortex_logits, memory_logp, labels):
-    optimiser = torch.optim.Adam([ca1.log_trust], lr=0.05)
-    for _ in range(300):
-        loss = F.cross_entropy(cortex_logits + ca1.trust * memory_logp, labels)
+class Recalled:
+    """What one set of rows recalled, and the rule that turns it into an answer."""
+
+    def __init__(self, lo, memory, similar, labels, known, hi=None):
+        self.lo, self.memory, self.similar, self.labels = lo, memory, similar, labels
+        self.known, self.hi = known, hi
+
+    def decide(self, ca1, use: float):
+        """-> (cortex logits that answered, frontal's log-probs, memory weight,
+        which rows used expertise). brain.perceive's rule, batched: the
+        cautious read is mixed with memory; if that answer is a name the
+        store holds, the expert read is mixed with memory instead."""
+        if self.hi is None:
+            fused, w, _ = ca1.fuse(self.lo, self.memory, self.similar, use)
+            return self.lo, fused, w, torch.zeros(len(self.lo), dtype=torch.bool,
+                                                    device=self.lo.device)
+        with torch.no_grad():                     # only its argmax is used
+            first = ca1.fuse(self.lo, self.memory, self.similar, use)[0]
+        expert = self.known[first.argmax(-1)]
+        used = torch.where(expert[:, None], self.hi, self.lo)
+        fused, w, _ = ca1.fuse(used, self.memory, self.similar, use)
+        return used, fused, w, expert
+
+
+def fit_comparator(ca1, sets: list, use: float) -> float:
+    """CA1's comparator, fitted on validation rows (familiar and hidden-class)
+    to make frontal's mixed answer as likely as possible."""
+    for m in ca1.comparator.modules():
+        if isinstance(m, torch.nn.Linear):
+            m.reset_parameters()
+    with torch.no_grad():
+        ca1.comparator[2].bias.fill_(-1.5)        # start mostly on cortex's side
+    optimiser = torch.optim.AdamW(ca1.comparator.parameters(), lr=1e-2, weight_decay=1e-3)
+    for _ in range(C.GATE_STEPS):
+        loss = sum(F.nll_loss(r.decide(ca1, use)[1], r.labels, reduction="sum") for r in sets)
+        loss = loss / sum(len(r.labels) for r in sets)
         optimiser.zero_grad()
         loss.backward()
         optimiser.step()
-    return float(ca1.trust.detach())
+    return float(loss.detach())
 
 
 def fit_value(amygdala, features, correct):
@@ -1060,13 +1182,19 @@ def _fingerprint(manifest: dict, caches: dict, cut: tuple) -> dict:
             "snd_stamp": listed.get("snd_stamp"),
             "round7": [listed.get("inet_more2_stamp"), listed.get("vgg_stamp"),
                        [listed.get("stamp_img_%s" % p) for p in REND_SPLITS]],
+            #  Absent when round 12 is off, so the earlier rounds' cortices still match.
+            **({"round12": [listed.get("stamp_%s_%s" % s) for s in ROUND12_SPLITS]}
+               if C.TRAIN_ON_ROUND12 else {}),
             "train_on": [C.TRAIN_ON_EXTRA, C.TRAIN_ON_TINY, C.TRAIN_ON_INET],
             "train_images": len(caches[("img", "train")]),
             "train_sounds": len(caches[("aud", "train")]), "cut": sorted(cut)}
 
 
 def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
-          candidate: bool = False) -> dict:
+          candidate: bool = False, name: str = "", source: str = "") -> dict:
+    """name: write every output as v2b_<name>* (implies a candidate).
+    source: with refit, the cortex in v2b_cortex_best_<source>.pt
+    ("deployed" for v2b_cortex_best.pt); default, this run's own."""
     torch.manual_seed(C.SEED)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     manifest = json.loads(_path("manifest.json").read_text())
@@ -1104,6 +1232,7 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
     if C.TRAIN_ON_RENDITIONS and data.have_renditions() and not rend:
         raise SystemExit("the renditions are fetched but not encoded -- run encode first")
     rend_train, rend_dropped, more2_dropped = [], 0, 0
+    round12, round12_dropped = [], {}
     learn_rend = C.TRAIN_ON_RENDITIONS and bool(rend)
     if inet_more2 is not None or learn_rend:
         #  LEAK BACKSTOP for pictures: a NEW training picture whose SigLIP
@@ -1139,12 +1268,18 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
                 rend_dropped += dropped
                 print("  renditions %s: %d training pictures (%d copies of a val/test picture "
                       "dropped)" % (part, len(kept), dropped))
+        if C.TRAIN_ON_ROUND12:
+            for part, bar in (("inet_more3", C.IMAGE_NEAR_COPY), ("sketch2_train", C.REND_NEAR_COPY)):
+                kept, round12_dropped[part] = unlike_image_tests(Cache("img", part, dims), bar)
+                round12.append(kept)
+                print("  round-12 %s: %d training pictures (%d copies of a val/test picture dropped)"
+                      % (part, len(kept), round12_dropped[part]))
         del held_img
         torch.cuda.empty_cache()
     caches[("img", "train")] = Joined([caches[("img", "train")], extra,
                                        tiny.get("tiny_train") if learn_tiny else None,
                                        inet.get("inet_train") if learn_inet else None,
-                                       inet_more, inet_more2] + rend_train)
+                                       inet_more, inet_more2] + rend_train + round12)
     caches[("img", "val")] = Joined([caches[("img", "val")],
                                      tiny.get("tiny_val") if learn_tiny else None,
                                      inet.get("inet_val") if learn_inet else None])
@@ -1201,6 +1336,13 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
                   % (vgg_count, vgg_dropped))
         elif C.TRAIN_ON_VGGSOUND and C.VGGSOUND_NAMES and data.have_vggsound():
             raise SystemExit("VGGSound is fetched but not encoded -- run encode first")
+        if C.TRAIN_ON_ROUND12:
+            #  YouTube, like the AudioSet tests: checked against every held-out clip.
+            fresh, round12_dropped["r12_train"] = unlike_tests(Cache("aud", "r12_train", dims), every_held)
+            round12.append(fresh)
+            more_train = Joined([more_train, fresh])
+            print("  round-12 sounds: %d training clips (%d near-copies of a val/test clip dropped)"
+                  % (len(fresh), round12_dropped["r12_train"]))
     esc_train = caches[("aud", "train")]
     if more_train is not None:
         caches[("aud", "train")] = Joined([esc_train, more_train])
@@ -1274,13 +1416,15 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
     #  never overwritten; it is promoted by renaming only if it wins on
     #  validation (and costs no extra disk: D: had ~1.8 GB free).
     tag = (("_without_" + "+".join(n.replace("->", "-") for n in cut)) if cut
-           else "_candidate" if candidate else "")
+           else "_" + name if name else "_candidate" if candidate else "")
+    candidate = candidate or bool(name)
     fingerprint = _fingerprint(manifest, caches, cut)
     if refit:
         #  REFIT: the cortex the last run kept, unchanged -- only the stages
         #  after it run (keep, memory, expertise, amygdala, measurement). The
         #  cortex is deterministic: retraining it would reproduce it in 90 min.
-        source = C.CHECKPOINT.with_name("v2b_cortex_best%s.pt" % tag)
+        source = C.CHECKPOINT.with_name("v2b_cortex_best%s.pt" % (
+            "" if source == "deployed" else "_" + source if source else tag))
         kept = torch.load(source, map_location=device, weights_only=False)
         if kept.get("fingerprint") != fingerprint:
             raise SystemExit("refusing --refit: %s was trained on something else\n  it: %s\n"
@@ -1351,54 +1495,50 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
           % (episode_bar, 100 * C.EPISODE_QUANTILE))
 
     # -- hippocampus -----------------------------------------------------------
-    #  Entorhinal keys learn from the TRAINING examples only (leave-one-out);
-    #  the extra examples are stored, not learned from.
+    #  Entorhinal keys learn from the TRAINING examples only (leave-one-out).
     entorhinal = Entorhinal(dims.embed).to(device)
     ca1 = CA1().to(device)
     train_memory(entorhinal, ca1, trained_bank, trained_labels, vocab, device)
+    entorhinal.eval()
+    torch.cuda.empty_cache()
+    #  The store as the dashboard will search it: one key per memory.
+    bank_keys = keys_of(entorhinal, bank)
+    #  A few POT vectors travel with the keys so the dashboard can prove the
+    #  keys were made by the entorhinal it loads. The vectors themselves
+    #  (1.56 GB on the card) are not needed again.
+    probe = bank[:8].float().cpu()
+    del bank, trained_bank
     torch.cuda.empty_cache()
 
-    def recall_all(vectors):
-        """_recall in 1,024-query chunks (topk is per row: identical results)."""
-        rows = max(64, min(1024, 2 * C.MEMORY_SIM_BUDGET // len(bank)))
-        with torch.no_grad():
-            logp, closest = [], []
-            for start in range(0, len(vectors), rows):
-                lp, cl = _recall(entorhinal, ca1, bank, bank_labels,
-                                 vectors[start:start + rows].to(device), vocab)
-                logp.append(lp)
-                closest.append(cl)
-            return torch.cat(logp), torch.cat(closest)
-
-    def memory_of(part, store, store_labels):
-        rows = max(64, min(1024, 2 * C.MEMORY_SIM_BUDGET // len(store)))
-        with torch.no_grad():
-            logp, closest = [], []
-            vectors = both(part, 1).to(device)
-            for start in range(0, len(vectors), rows):
-                lp, cl = _recall(entorhinal, ca1, store, store_labels,
-                                 vectors[start:start + rows], vocab)
-                logp.append(lp)
-                closest.append(cl)
-            return torch.cat(logp), torch.cat(closest)
+    def memory_of(vectors, hide=None):
+        return recall(ca1, bank_keys, bank_labels, keys_of(entorhinal, vectors), vocab, hide)
 
     val_logits, val_labels = both("val", 0).to(device), both("val", 3).to(device)
     test_logits, test_labels = both("test", 0).to(device), both("test", 3).to(device)
     n_img = len(caches[("img", "test")])
+    val_memory, val_similar = memory_of(both("val", 1))
 
-    #  CA1's familiarity gate, from the validation set's similarities.
-    _, val_closest_all = memory_of("val", bank, bank_labels)
-    set_familiarity(ca1, val_closest_all)
+    #  CA1's familiarity, from the validation set's similarities.
+    set_familiarity(ca1, val_similar[:, 0])
     print("  CA1 familiarity: half-open at similarity %.3f, fading over %.3f"
           % (float(ca1.familiar_at), float(ca1.familiar_width)))
 
-    # -- EXPERTISE: how much correction a FAMILIAR answer gets ----------------
-    #  The cautious keep (above) answers first. If that answer is a name the
-    #  store holds memories of, the input is re-read at a stronger keep,
-    #  chosen here on validation together with CA1's trust. See EXPERTISE in
-    #  config_v2b.py for the measurement that motivated it.
     known = torch.zeros(vocab, dtype=torch.bool, device=device)
     known[bank_labels.unique()] = True
+
+    #  HIDDEN-CLASS REPLAY for the comparator: a fixed random GATE_NOVEL_SHARE
+    #  of the validation classes, each of their rows recalled again from the
+    #  store with every memory of its own class invisible -- and, the store
+    #  holding none, not "known" for expertise either.
+    classes = val_labels.unique().cpu().numpy()
+    hidden_classes = np.random.default_rng(C.SEED).choice(
+        classes, int(round(C.GATE_NOVEL_SHARE * len(classes))), replace=False)
+    hide = torch.zeros(vocab, dtype=torch.bool, device=device)
+    hide[torch.from_numpy(hidden_classes).to(device)] = True
+    novel_rows = hide[val_labels].nonzero().flatten()
+    novel_memory, novel_similar = memory_of(both("val", 1)[novel_rows.cpu()], hide)
+    print("  comparator: %d validation rows, + %d replayed with their class (%d of %d) hidden"
+          % (len(val_labels), len(novel_rows), len(hidden_classes), len(classes)))
 
     def at_keep(keep, parts):
         """Final-pass logits of these caches with `keep` of the correction."""
@@ -1412,35 +1552,22 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
     #  Memory reaches frontal only through both of these, as in brain.perceive.
     use = float(wiring.open("POT->hippocampus") and wiring.open("hippocampus->frontal"))
 
-    def decide(lo, hi, memory, gate, trust):
-        """-> (cortex logits that answered, fused, which rows used expertise)."""
-        gate = gate * use
-        first = lo + trust * gate * memory
-        if hi is None:
-            return lo, first, torch.zeros(len(lo), dtype=torch.bool, device=lo.device)
-        expert = known[first.argmax(-1)]
-        used = torch.where(expert[:, None], hi, lo)
-        return used, used + trust * gate * memory, expert
+    def validation_sets(hi):
+        familiar = Recalled(val_logits, val_memory, val_similar, val_labels, known, hi)
+        novel = Recalled(val_logits[novel_rows], novel_memory, novel_similar,
+                         val_labels[novel_rows], known & ~hide,
+                         None if hi is None else hi[novel_rows])
+        return familiar, novel
 
-    with torch.no_grad():
-        val_memory, val_closest = memory_of("val", bank, bank_labels)
-        val_gate = ca1.familiarity(val_closest)[:, None]
+    def accuracy(scores, y):
+        return float((scores.argmax(-1) == y).float().mean() * 100)
 
-    def fit_rule(hi):
-        """CA1's trust for this rule, on validation (as fit_trust does)."""
-        with torch.no_grad():
-            ca1.log_trust.zero_()
-        optimiser = torch.optim.Adam([ca1.log_trust], lr=0.05)
-        for _ in range(300):
-            loss = F.cross_entropy(decide(val_logits, hi, val_memory, val_gate, ca1.trust)[1],
-                                   val_labels)
-            optimiser.zero_grad()
-            loss.backward()
-            optimiser.step()
-        with torch.no_grad():
-            fused = decide(val_logits, hi, val_memory, val_gate, ca1.trust)[1]
-        return float(ca1.trust.detach()), float((fused.argmax(-1) == val_labels).float().mean() * 100)
-
+    # -- EXPERTISE and the comparator, chosen together on validation --------
+    #  The cautious keep (above) answers first. If that answer is a name the
+    #  store holds memories of, the input is re-read at a stronger keep. Each
+    #  candidate keep gets its own comparator; the keep is chosen on the
+    #  ordinary validation rows (the hidden-class replay only teaches the
+    #  comparator caution, it does not vote on the keep).
     val_parts = [caches[("img", "val")], caches[("aud", "val")]]
     candidates = [None]
     if C.EXPERTISE and use and wiring.open("hippocampus->POT"):
@@ -1448,42 +1575,71 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
     scores = {}
     for k in candidates:
         hi = at_keep(k, val_parts) if k is not None else None
-        scores[k] = fit_rule(hi)
-        del hi
-    keep_expert = max(candidates, key=lambda k: scores[k][1])
+        familiar, novel = validation_sets(hi)
+        fit_comparator(ca1, [familiar, novel], use)
+        with torch.no_grad():
+            scores[k] = (accuracy(familiar.decide(ca1, use)[1], val_labels),
+                         accuracy(novel.decide(ca1, use)[1], novel.labels))
+        del hi, familiar, novel
+    keep_expert = max(candidates, key=lambda k: scores[k][0])
     val_hi = at_keep(keep_expert, val_parts) if keep_expert is not None else None
-    trust, _ = fit_rule(val_hi)
+    familiar, novel = validation_sets(val_hi)
+    comparator_loss = fit_comparator(ca1, [familiar, novel], use)
+    with torch.no_grad():
+        val_used, val_fused, val_weight, val_expert = familiar.decide(ca1, use)
+        novel_weight = novel.decide(ca1, use)[2]
+    comparator = {"loss": round(comparator_loss, 4), "hidden_classes": len(hidden_classes),
+                  "replayed_rows": len(novel_rows),
+                  "validation": {"cortex": accuracy(val_used, val_labels),
+                                 "memory": accuracy(val_memory, val_labels),
+                                 "final": accuracy(val_fused, val_labels),
+                                 "memory_weight": float(val_weight.mean())},
+                  "hidden_class_replay": {"memory_weight": float(novel_weight.mean()),
+                                          "final": scores[keep_expert][1]}}
     expertise = {"keep": keep_expert, "cautious_keep": chosen,
-                 "validation": {("off" if k is None else str(k)): round(v[1], 2)
-                                for k, v in scores.items()}}
+                 "validation": {("off" if k is None else str(k)): round(v[0], 2)
+                                for k, v in scores.items()},
+                 "validation_share_expert": round(float(val_expert.float().mean() * 100), 1)}
     emit({"stage": "expertise", "keep": keep_expert, "validation": expertise["validation"]})
     print("  expertise: familiar answers re-read at keep %s (pooled validation %s)"
           % (keep_expert, "  ".join("%s %.2f%%" % kv for kv in expertise["validation"].items())))
+    print("  comparator: memory's share of the answer %.2f on validation, %.2f with the class "
+          "hidden;  validation cortex %.2f%%  memory %.2f%%  final %.2f%%"
+          % (comparator["validation"]["memory_weight"], float(novel_weight.mean()),
+             comparator["validation"]["cortex"], comparator["validation"]["memory"],
+             comparator["validation"]["final"]))
 
     # -- amygdala ------------------------------------------------------------------
     amygdala = Amygdala().to(device)
     with torch.no_grad():
-        val_used, val_fused, val_expert = decide(val_logits, val_hi, val_memory, val_gate, ca1.trust)
-        val_features = Amygdala.features(val_used, val_memory, val_fused, val_closest)
+        val_features = Amygdala.features(val_used, val_memory, val_fused, val_similar[:, 0],
+                                         val_weight)
         val_correct = (val_fused.argmax(-1) == val_labels).float()
-        expertise["validation_share_expert"] = round(float(val_expert.float().mean() * 100), 1)
-    del val_hi
+    del val_hi, familiar, novel
     fit_value(amygdala, val_features, val_correct)
 
-    def accuracy(scores, y):
-        return float((scores.argmax(-1) == y).float().mean() * 100)
+    def measure(lo, vectors, labels, cache, hi=None):
+        """A test set through the same memory, expertise, comparator and scoring."""
+        memory, similar = memory_of(vectors)
+        if hi is None and keep_expert is not None:
+            hi = at_keep(keep_expert, [cache] if not isinstance(cache, list) else cache)
+        rows = Recalled(lo.to(device), memory, similar, labels.to(device), known, hi)
+        with torch.no_grad():
+            used, fused, weight, expert = rows.decide(ca1, use)
+            y = rows.labels
+            return {"cortex": accuracy(used, y), "cortex_cautious": accuracy(rows.lo, y),
+                    "expert_share": float(expert.float().mean() * 100),
+                    "memory": accuracy(memory, y), "fused": accuracy(fused, y),
+                    "memory_weight": round(float(weight.mean()), 4)}, \
+                (used, memory, fused, similar, weight, y)
 
     # -- measure on the test set ------------------------------------------------
     results = {}
+    test_parts = [caches[("img", "test")], caches[("aud", "test")]]
+    _, (used, memory, fused, similar, weight, labels) = measure(
+        test_logits, both("test", 1), test_labels, test_parts)
     with torch.no_grad():
-        test_memory, test_closest = memory_of("test", bank, bank_labels)
-        test_gate = ca1.familiarity(test_closest)[:, None]
-    test_hi = (at_keep(keep_expert, [caches[("img", "test")], caches[("aud", "test")]])
-               if keep_expert is not None else None)
-    with torch.no_grad():
-        labels = test_labels
-        used, fused, expert = decide(test_logits, test_hi, test_memory, test_gate, ca1.trust)
-        value = amygdala(Amygdala.features(used, test_memory, fused, test_closest))
+        value = amygdala(Amygdala.features(used, memory, fused, similar[:, 0], weight))
         for kind, part in (("image", slice(0, n_img)), ("audio", slice(n_img, None))):
             y = labels[part]
             right = (fused[part].argmax(-1) == y)
@@ -1491,9 +1647,9 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
             results[kind] = {
                 "cortex": accuracy(used[part], y),
                 "cortex_cautious": accuracy(test_logits[part], y),
-                "expert_share": float(expert[part].float().mean() * 100),
-                "memory": accuracy(test_memory[part], y),
+                "memory": accuracy(memory[part], y),
                 "fused": float(right.float().mean() * 100),
+                "memory_weight": round(float(weight[part].mean()), 4),
                 "answered": float(answered.float().mean() * 100),
                 "accuracy_when_answered": float(right[answered].float().mean() * 100)
                 if answered.any() else 0.0,
@@ -1501,46 +1657,28 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
                 if (~answered).any() else 0.0,
                 "per_pass": outs[("img" if kind == "image" else "aud", "test")][2],
             }
-    del test_hi
-    growth = {"every training example": {
-        "memories": len(bank), "trust": round(trust, 4),
-        "image": {k: results["image"][k] for k in ("memory", "fused")},
-        "audio": {k: results["audio"][k] for k in ("memory", "fused")}}}
-
-    def measure(lo_logits, vectors, labels, cache):
-        """A further test set through the same memory, expertise and scoring."""
-        with torch.no_grad():
-            mem, closest = recall_all(vectors)
-            gate = ca1.familiarity(closest)[:, None]
-        hi = at_keep(keep_expert, [cache]) if keep_expert is not None else None
-        with torch.no_grad():
-            lo = lo_logits.to(device)
-            used, fused, expert = decide(lo, hi, mem, gate, ca1.trust)
-            y = labels.to(device)
-            return {"cortex": accuracy(used, y), "cortex_cautious": accuracy(lo, y),
-                    "expert_share": float(expert.float().mean() * 100),
-                    "memory": accuracy(mem, y), "fused": accuracy(fused, y)}
+    del used, memory, fused, similar, weight
 
     if tiny_test is not None:
         t_logits, t_vectors, _, t_labels = outs[("img", "tiny_test")]
-        results["tiny"] = dict(measure(t_logits, t_vectors, t_labels, tiny_test),
+        results["tiny"] = dict(measure(t_logits, t_vectors, t_labels, tiny_test)[0],
                                pictures=len(tiny_test))
 
     if inet_test is not None:
         i_logits, i_vectors, _, i_labels = outs[("img", "inet_test")]
-        results["inet"] = dict(measure(i_logits, i_vectors, i_labels, inet_test),
+        results["inet"] = dict(measure(i_logits, i_vectors, i_labels, inet_test)[0],
                                pictures=len(inet_test),
                                classes=int(len(np.unique(inet_test.labels))))
 
     for key, cache in rend_tests.items():
         r_logits, r_vectors, _, r_labels = outs[("img", "%s_test" % key)]
-        results[key] = dict(measure(r_logits, r_vectors, r_labels, cache), pictures=len(cache),
+        results[key] = dict(measure(r_logits, r_vectors, r_labels, cache)[0], pictures=len(cache),
                             classes=int(len(np.unique(cache.labels))))
 
     for key, part in (("aset", "snd_atest"), ("fsd", "snd_ftest")):
         if part in sound:
             s_logits, s_vectors, _, s_labels = outs[("aud", part)]
-            results[key] = dict(measure(s_logits, s_vectors, s_labels, sound[part]),
+            results[key] = dict(measure(s_logits, s_vectors, s_labels, sound[part])[0],
                                 clips=len(sound[part]),
                                 names=int(len(np.unique(sound[part].labels))))
 
@@ -1549,7 +1687,7 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
     open_result = None
     if open_test is not None:
         o_logits, o_vectors, _, o_labels = run(cortex, open_test, words, device)
-        open_result = dict(measure(o_logits, o_vectors, o_labels, open_test),
+        open_result = dict(measure(o_logits, o_vectors, o_labels, open_test)[0],
                            pictures=len(open_test), classes=10,
                            #  Trained ImageNet photos make neighbours of these ten
                            #  (other spaniels, trucks, brass) trained classes, and
@@ -1566,7 +1704,7 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S"), "epochs": epochs,
         "examples_seen": seen, "cortex_minutes": round(cortex_minutes, 2),
         "trainable": {"cortex": trainable,
-                      "memory": sum(p.numel() for p in entorhinal.parameters()) + 2,
+                      "memory": sum(p.numel() for m in (entorhinal, ca1) for p in m.parameters()),
                       "amygdala": sum(p.numel() for p in amygdala.parameters())},
         "untrained": {"image": untrained["img"], "audio": untrained["aud"],
                       "tiny": untrained.get("tiny"), "inet": untrained.get("inet"),
@@ -1580,15 +1718,20 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
         "inet_more2_photos": len(inet_more2) if inet_more2 is not None else 0,
         "inet_more2_copies_dropped": more2_dropped,
         "vgg_sounds": vgg_count, "vgg_near_copies_dropped": vgg_dropped,
+        "round12": {p: len(c) for (_, p), c in zip(ROUND12_SPLITS, round12)},
+        "round12_copies_dropped": round12_dropped,
         "best_epoch": best_epoch["epoch"], "epoch_curve": epoch_curve,
-        "test": results, "trust": trust, "sharpness": float(ca1.sharpness.detach()),
-        "memory_growth": growth, "open_vocabulary": open_result,
+        "test": results, "comparator": comparator, "sharpness": float(ca1.sharpness.detach()),
+        "memories": len(bank_labels), "open_vocabulary": open_result,
         "correction_kept": chosen, "expertise": expertise, "refit": refit,
         "candidate": bool(candidate),
+        "tag": tag,
         #  The epoch_curve "loss" is the smoothed loss on dropped-out inputs: its
         #  floor is ~1.06 with these settings, so it does not compare with runs
         #  trained without them.
         "label_smoothing": C.LABEL_SMOOTHING, "feature_dropout": C.FEATURE_DROPOUT,
+        "zero_shot_keep": C.ZERO_SHOT_KEEP, "zero_shot_t": C.ZERO_SHOT_T,
+        "zero_shot_every_pass": C.ZERO_SHOT_EVERY_PASS,
         "episode_similarity": episode_bar,
         "familiarity": {"half_open_at": float(ca1.familiar_at), "width": float(ca1.familiar_width)},
         "keep_curve_validation": {str(k): v for k, v in curve.items()},
@@ -1616,12 +1759,16 @@ def train(epochs: int = C.EPOCHS, cut: tuple = (), refit: bool = False,
                 "names": manifest["names"], "kinds": manifest["kinds"], "record": record}, path)
     if not cut:
         sources = caches[("img", "train")].sources + caches[("aud", "train")].sources
-        trained = np.ones(len(bank), bool)
         import os
         target = C.MEMORY_BANK.with_name("v2b_memory%s.npz" % tag)
         part = target.with_suffix(".tmp.npz")
-        np.savez(part, vectors=bank.cpu().numpy().astype(np.float16),
-                 labels=bank_labels.cpu().numpy(), sources=np.array(sources), trained=trained)
+        with torch.no_grad():
+            probe_keys = entorhinal(probe.to(device)).cpu().numpy()
+        #  Keys, not vectors: 339,364 x 256 at float16 is 0.17 GB against the
+        #  0.86 GB file of POT vectors it replaces, and nothing is re-keyed at load.
+        np.savez(part, keys=bank_keys.cpu().numpy().astype(np.float16),
+                 labels=bank_labels.cpu().numpy(), sources=np.array(sources),
+                 probe_vectors=probe.numpy(), probe_keys=probe_keys)
         os.replace(part, target)                 # never a half-written bank
     (C.ROOT / "results").mkdir(exist_ok=True)
     (C.ROOT / "results" / ("v2b_train%s.json" % tag)).write_text(json.dumps(record, indent=2))
@@ -1667,7 +1814,8 @@ def report(record: dict) -> None:
     print("\n" + "=" * 74)
     print("v2.B TRAINED%s  (%d epochs, %.1f min for cortex)"
           % (" WITHOUT " + ", ".join(record["trained_without"]) if record["trained_without"]
-             else " -- CANDIDATE (saved as *_candidate; the dashboard still loads v2b.pt)"
+             else " -- CANDIDATE (saved as v2b%s.pt; the dashboard opens it with --model %s)"
+             % (record.get("tag", "_candidate"), record.get("tag", "_candidate")[1:])
              if record.get("candidate") else "",
              record["epochs"], record["cortex_minutes"]))
     print("models: %s" % "  ".join("%s=%s" % kv for kv in record["models"].items()))
@@ -1717,7 +1865,14 @@ def report(record: dict) -> None:
                  t["accuracy_when_abstaining"]))
         print("  %s by frontal pass (cautious keep): %s"
               % (kind, "  ".join("%.1f%%" % v for v in t["per_pass"])))
-    print("CA1 trust in memory %.3f, sharpness %.1f" % (record["trust"], record["sharpness"]))
+    g = record["comparator"]
+    print("CA1 comparator: memory's share of the answer %.2f on validation (%.2f with the class "
+          "hidden), sharpness %.1f" % (g["validation"]["memory_weight"],
+                                       g["hidden_class_replay"]["memory_weight"],
+                                       record["sharpness"]))
+    print("  share per test: %s" % "  ".join(
+        "%s %.2f" % (k, v["memory_weight"]) for k, v in record["test"].items()
+        if isinstance(v, dict) and "memory_weight" in v))
     o = record.get("open_vocabulary")
     if o:
         print("OPEN VOCABULARY (%d pictures of %d never-trained classes, out of %d names):"
@@ -1725,10 +1880,6 @@ def report(record: dict) -> None:
         print("  untrained %.1f%%   full correction %.1f%%   kept %.2f: cortex %.1f%%  "
               "cortex+memory %.1f%%" % (o["untrained"], o.get("full_correction") or 0,
                                         record.get("correction_kept", 1.0), o["cortex"], o["fused"]))
-    for store, g in record.get("memory_growth", {}).items():
-        print("  memory store %-28s %6d memories  trust %.3f  image %.1f%% -> %.1f%%  audio %.1f%% -> %.1f%%"
-              % (store, g["memories"], g["trust"], g["image"]["memory"], g["image"]["fused"],
-                 g["audio"]["memory"], g["audio"]["fused"]))
     cov = record["gradient_coverage"]
     print("gradient coverage: %d / %d%s" % (cov["covered"], cov["total"],
                                             "" if not cov["missing"] else "  MISSING %s" % cov["missing"]))
@@ -1736,6 +1887,19 @@ def report(record: dict) -> None:
         print("points lost when cut AFTER training (overstates; use --cut):")
         for name, cost in record["ablation"].items():
             print("  %-20s image %6.2f   audio %6.2f" % (name, cost["image"], cost["audio"]))
+
+
+def wait_for_gpu() -> None:
+    """Hold an unattended run back while something else (an open dashboard)
+    has the card."""
+    import torch
+    said = False
+    while torch.cuda.is_available() and torch.cuda.mem_get_info()[0] / 1e9 < C.GPU_FREE_GB:
+        if not said:
+            print("waiting for the GPU: %.1f GB free, %.1f needed -- close the dashboard to go on"
+                  % (torch.cuda.mem_get_info()[0] / 1e9, C.GPU_FREE_GB), flush=True)
+            said = True
+        time.sleep(30)
 
 
 def main() -> int:
@@ -1748,6 +1912,11 @@ def main() -> int:
                         help="open the live training monitor window")
     parser.add_argument("--refit", action="store_true",
                         help="reuse the cortex the last run kept; redo the stages after it")
+    parser.add_argument("--tag", default="", metavar="NAME",
+                        help="write every output as v2b_NAME* (the deployed model is untouched)")
+    parser.add_argument("--from", dest="source", default="", metavar="ROUND",
+                        help="with --refit: the cortex in v2b_cortex_best_ROUND.pt "
+                             "('deployed' for v2b_cortex_best.pt)")
     parser.add_argument("--candidate", action="store_true",
                         help="write every output as *_candidate: the deployed model is untouched")
     args = parser.parse_args()
@@ -1758,8 +1927,11 @@ def main() -> int:
         import sys
         subprocess.Popen([sys.executable, "-m", "v2b.monitor"], cwd=str(C.ROOT))
     _round5_ready()
+    if args.tag:                                 # tagged runs are the unattended ones
+        wait_for_gpu()
     encode(fresh=args.fresh)
-    train(args.epochs, tuple(args.cut), refit=args.refit, candidate=args.candidate)
+    train(args.epochs, tuple(args.cut), refit=args.refit, candidate=args.candidate,
+          name=args.tag, source=args.source)
     return 0
 
 

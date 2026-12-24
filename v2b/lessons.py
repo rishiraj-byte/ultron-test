@@ -296,25 +296,26 @@ def lesson_7() -> None:
     names = brain.frontal.names
     bank, _ = brain.hippocampus.size
     say("RAG = before answering, RETRIEVE similar stored examples and let them")
-    say("vote. v2.B's store holds every training example (%s of them) as the" % f"{bank:,}")
-    say("vector POT sent frontal; ENTORHINAL maps it to a memory key, and the")
-    say("search is one matrix product (faiss).\n")
+    say("vote. v2.B's store holds every training example (%s of them) as a" % f"{bank:,}")
+    say("memory KEY: ENTORHINAL maps what POT sent frontal into key space, and")
+    say("the search is one matrix product over every stored key.\n")
     if not bank:
         say("No consolidated memory yet -- run  python -m v2b.train  first.")
         return
     picture, truth = _picture(cls=90, which=1)                # a train, from the TEST set
     thought = brain.perceive(image=picture)
     say("   a TEST picture of a %s (never stored) recalls:" % truth)
-    for sim, label, weight, what in thought.recalled[:8]:
-        say("        %-14s similarity %.3f   (%s)" % (label, sim, what[1]))
+    for sim, label, source in thought.recalled[:8]:
+        say("        %-14s similarity %.3f   (%s)" % (label, sim, source))
     say("\n   CA1 vote (sharpness %.1f): %s" % (float(brain.ca1.sharpness.detach()), ", ".join(
         "%s %.0f%%" % (n, 100 * p) for n, p in thought.memory_top[:3])))
     say("   cortex alone:            %s" % ", ".join(
         "%s %.0f%%" % (n, 100 * p) for n, p in thought.cortex_top[:3]))
-    say("   CA1 familiarity %.2f (%s): how much memory is allowed to vote"
+    say("   CA1 familiarity %.2f (%s): how close the nearest memory is"
         % (thought.familiarity, "familiar" if thought.familiarity >= 0.5 else "novel"))
-    say("   final = cortex + %.2f trust x %.2f familiarity x memory: %s"
-        % (thought.trust, thought.familiarity, ", ".join(
+    say("   CA1's comparator gives memory %.0f%% of the answer:" % (100 * thought.memory_weight))
+    say("   final = %.2f x cortex + %.2f x memory: %s"
+        % (1 - thought.memory_weight, thought.memory_weight, ", ".join(
         "%s %.0f%%" % (n, 100 * p) for n, p in thought.top[:3])))
     say("   amygdala value %.2f -> %s" % (thought.value,
                                          "not sure" if thought.abstained else "answers"))

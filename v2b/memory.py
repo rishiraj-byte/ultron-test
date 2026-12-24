@@ -8,26 +8,37 @@ HIPPOCAMPUS, as retrieval-augmented recognition (RAG), in the anatomy's order:
                                of the same kind land near each other -- this is
                                what makes recall generalise past the exact
                                picture it stored.
-        -> DG / CA3            the store, searched by similarity (faiss):
-                               every training example, plus examples it was
-                               never trained on (knowledge by retrieval alone)
-        -> CA1 / subiculum     the readout: the k nearest memories vote for
-                               their labels, sharper for closer matches
-                               (a trained temperature), and the vote reaches
-                               frontal with a trained weight -- how much
-                               frontal should trust memory over cortex.
+        -> DG / CA3            the store: one key per training example,
+                               searched exactly (one matrix product)
+        -> CA1 / subiculum     READS what came back. The k nearest memories
+                               vote for their labels, sharper for closer
+                               matches (a trained temperature). Then CA1's
+                               COMPARATOR -- a small trained network -- reads
+                               how close the memories are, how much they
+                               agree with each other and with cortex, and
+                               decides how far to trust memory FOR THIS INPUT.
+        -> frontal             answers with (1 - w) x cortex + w x memory.
+
+    The comparator replaced one global trust. Fitted once for the whole
+    validation set, that trust came out at 0.128 (round 9) and 0.233 (round
+    10), and the answer was WORSE than memory alone where memory was the
+    stronger side: round 10 ImageNet photos memory 86.5 / final 86.1, CIFAR
+    91.3 / 91.2. It also could not tell a novel input from a familiar one
+    except through one hand-set sigmoid on the nearest similarity, so memory
+    -- which only holds trained classes -- dragged never-trained pictures
+    toward them (round 10: cortex 77.8 -> final 74.7).
 
     EPISODES -- what YOU taught it -- take a separate, direct path: a
     stored episode that is (nearly) this same input votes for its label with
-    a strength that fades with similarity. It has to be separate: the trust
-    CA1 learns for consolidated memory is small (memory of what cortex trained
-    on adds little), and through it a correction could never win.
+    a strength that fades with similarity. A taught item is one memory among
+    ~340,000; through the comparator a correction could only ever be a nudge.
 
 AMYGDALA, as learned value. It reads how sure cortex is, how sure memory is,
-and whether the two agree, and outputs the probability that the answer about
-to be given is GOOD (correct). Low value makes motor cortex say "not sure"
-instead of asserting. Your GOOD/BAD tags ride on top: an answer you marked bad
-for something that looked like this is pushed away.
+whether the two agree and how much memory was used, and outputs the
+probability that the answer about to be given is GOOD (correct). Low value
+makes motor cortex say "not sure" instead of asserting. Your GOOD/BAD tags
+ride on top: an answer you marked bad for something that looked like this is
+pushed away.
 
 The trained parts here are small nn.Modules (entorhinal, CA1, amygdala); the
 store itself is data, not weights -- which is why teaching it a new thing
@@ -67,21 +78,26 @@ class Entorhinal(nn.Module):
 
 
 class CA1(nn.Module):
-    """The readout: recalled memories -> votes for frontal."""
+    """The readout: recalled memories -> what memory says, and how far to trust it."""
+
+    #  What the comparator reads. Every one is a number a reader of the
+    #  dashboard can check against the recalled list and the two answers.
+    GATE_FEATURES = ("closest memory", "mean recalled", "familiarity", "memory sure",
+                     "memory spread", "cortex sure", "cortex margin", "cortex = memory",
+                     "memory backs cortex", "cortex backs memory")
 
     def __init__(self):
         super().__init__()
-        #  log-parameterised so both stay positive while training.
+        #  log-parameterised so it stays positive while training.
         self.log_sharpness = nn.Parameter(torch.tensor(math.log(C.MEMORY_SHARPNESS)))
-        self.log_trust = nn.Parameter(torch.tensor(0.0))
-        #  FAMILIARITY (CA1 as a match / mismatch detector). How close the
-        #  nearest memory is, turned into a 0..1 gate on the vote. Without it
-        #  memory voted as confidently for a church -- whose nearest stored
-        #  pictures are CIFAR castles at similarity ~0.58 -- as for a familiar
-        #  picture (~0.89), and dragged never-trained classes from 76.5% to
-        #  67.8%. Set from the VALIDATION set's own similarities (train.py).
+        #  FAMILIARITY (CA1 as a match / mismatch detector): how close the
+        #  nearest memory is, as 1 familiar .. 0 novel. Calibrated on the
+        #  VALIDATION set's own similarities (train.py); one of the
+        #  comparator's inputs, and what the dashboard calls "familiar".
         self.register_buffer("familiar_at", torch.tensor(-10.0))
         self.register_buffer("familiar_width", torch.tensor(1.0))
+        self.comparator = nn.Sequential(nn.Linear(len(self.GATE_FEATURES), C.GATE_HIDDEN),
+                                        nn.GELU(), nn.Linear(C.GATE_HIDDEN, 1))
 
     def familiarity(self, closest: torch.Tensor) -> torch.Tensor:
         """Nearest-memory similarity -> 1 familiar .. 0 novel."""
@@ -91,25 +107,51 @@ class CA1(nn.Module):
     def sharpness(self) -> torch.Tensor:
         return self.log_sharpness.exp()
 
-    @property
-    def trust(self) -> torch.Tensor:
-        return self.log_trust.exp()
-
-    def vote(self, similarity: torch.Tensor, labels: torch.Tensor,
-             weights: torch.Tensor, vocab: int) -> torch.Tensor:
-        """similarity, labels, weights: N,k -> memory log-probabilities N,V."""
-        strength = torch.softmax(similarity * self.sharpness, dim=-1) * weights
+    def vote(self, similarity: torch.Tensor, labels: torch.Tensor, vocab: int) -> torch.Tensor:
+        """similarity, labels: N,k -> memory's answer as probabilities N,V."""
+        strength = torch.softmax(similarity * self.sharpness, dim=-1)
         votes = torch.zeros(similarity.shape[0], vocab, device=similarity.device)
-        votes.scatter_add_(1, labels, strength)
-        votes = votes / votes.sum(-1, keepdim=True).clamp_min(1e-8)
-        return torch.log(votes + C.MEMORY_FLOOR)
+        return votes.scatter_add_(1, labels, strength)
+
+    def gate_features(self, cortex_logits: torch.Tensor, memory: torch.Tensor,
+                      similarity: torch.Tensor) -> torch.Tensor:
+        """-> N x len(GATE_FEATURES), each roughly in 0..1."""
+        p = cortex_logits.float().softmax(-1)
+        top2 = p.topk(2, dim=-1).values
+        c_arg, m_arg = p.argmax(-1), memory.argmax(-1)
+        k = similarity.shape[-1]
+        spread = (-(memory * memory.clamp_min(1e-9).log()).sum(-1) / math.log(k)
+                  if k > 1 else torch.zeros(len(memory), device=memory.device))
+        closest = similarity[:, 0]
+        return torch.stack([closest, similarity.mean(-1), self.familiarity(closest),
+                            memory.max(-1).values, spread, top2[:, 0], top2[:, 0] - top2[:, 1],
+                            (c_arg == m_arg).float(),
+                            memory.gather(1, c_arg[:, None]).squeeze(1),
+                            p.gather(1, m_arg[:, None]).squeeze(1)], dim=-1)
+
+    def weight(self, features: torch.Tensor) -> torch.Tensor:
+        """The comparator: how far to trust memory for each input, 0..1."""
+        return torch.sigmoid(self.comparator(features)).squeeze(-1)
+
+    def fuse(self, cortex_logits: torch.Tensor, memory: torch.Tensor,
+             similarity: torch.Tensor, use: float = 1.0):
+        """-> (frontal's scores as log-probabilities, memory weight w, comparator inputs).
+
+        frontal answers with (1 - w) x cortex + w x memory. A mixture of the
+        two answers rather than a sum of their scores, so w reads directly as
+        "how much of this answer came from memory".
+        """
+        features = self.gate_features(cortex_logits, memory, similarity)
+        w = self.weight(features) * use
+        mixed = (1 - w)[:, None] * cortex_logits.float().softmax(-1) + w[:, None] * memory
+        return mixed.clamp_min(1e-12).log(), w, features
 
 
 class Amygdala(nn.Module):
     """How likely the answer about to be given is GOOD. Learned."""
 
     FEATURES = ("cortex sure", "cortex margin", "cortex spread", "memory sure",
-                "closest memory", "cortex = memory", "fused sure")
+                "closest memory", "cortex = memory", "fused sure", "memory weight")
 
     def __init__(self):
         super().__init__()
@@ -117,15 +159,15 @@ class Amygdala(nn.Module):
                                  nn.GELU(), nn.Linear(C.VALUE_HIDDEN, 1))
 
     @staticmethod
-    def features(cortex_logits, memory_logp, fused_logits, closest):
-        p = cortex_logits.softmax(-1)
+    def features(cortex_logits, memory, fused_logits, closest, weight):
+        """memory: probabilities, as CA1.vote returns them."""
+        p = cortex_logits.float().softmax(-1)
         top2 = p.topk(2, dim=-1).values
         spread = -(p * p.clamp_min(1e-9).log()).sum(-1) / math.log(p.shape[-1])
-        m = memory_logp.exp()
-        agree = (p.argmax(-1) == m.argmax(-1)).float()
+        agree = (p.argmax(-1) == memory.argmax(-1)).float()
         return torch.stack([top2[:, 0], top2[:, 0] - top2[:, 1], spread,
-                            m.max(-1).values, closest, agree,
-                            fused_logits.softmax(-1).max(-1).values], dim=-1)
+                            memory.max(-1).values, closest, agree,
+                            fused_logits.softmax(-1).max(-1).values, weight], dim=-1)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(self.net(features)).squeeze(-1)
@@ -153,12 +195,12 @@ class Hippocampus:
         self.entorhinal = entorhinal
         self.directory = directory
         self.embed = entorhinal.embed
-        # consolidated: POT vectors of every training example
-        self.bank_vectors = np.zeros((0, self.embed), np.float32)
+        # consolidated: one entorhinal key per training example, and its label
+        self.bank_keys = np.zeros((0, C.KEY_DIM), np.float32)
         self.bank_labels = np.zeros(0, np.int64)
         self.bank_sources: list[str] = []
-        self.bank_trained = np.zeros(0, bool)
         self.known: set = set()
+        self.problem = ""
         #  The taught-episode bar; brain.py sets the trained model's value.
         self.similar_at = C.EPISODE_SIMILARITY
         # episodic: what you taught it
@@ -166,36 +208,49 @@ class Hippocampus:
         self.kept_vectors = np.zeros((0, self.embed), np.float32)
         self.scratch: dict[int, tuple[Episode, np.ndarray]] = {}
         self._next = 1
-        self._keys = None
-        self._index = None
-        self._label_of: dict[str, int] = {}
+        self._where = None
         self.load_episodes()
 
     # -- loading -------------------------------------------------------------
     def load_bank(self, path=C.MEMORY_BANK) -> None:
+        """The store as train.py wrote it: keys, labels, where each came from.
+
+        It used to hold every POT vector (339,364 x 1,152, 0.78 GB as float16)
+        and re-key all of them through entorhinal on every start -- twice, and
+        faiss kept a third copy of the keys. Only the keys are ever searched,
+        so only the keys are stored (train.py writes them).
+        """
         if not path.exists():
             return
         saved = np.load(path, allow_pickle=False)
-        if saved["vectors"].shape[1:] != (self.embed,):
+        if "keys" not in saved.files:
+            self.problem = ("%s predates the RAG reader -- rebuild it: "
+                            "python -m v2b.train --refit" % path.name)
             return
-        self.bank_vectors = saved["vectors"].astype(np.float32)
+        keys = saved["keys"]
+        probe, probe_keys = saved["probe_vectors"], saved["probe_keys"]
+        #  The keys are only meaningful to the entorhinal that made them. The
+        #  file carries a few POT vectors with their keys to prove it.
+        if keys.shape[1:] != (C.KEY_DIM,) or probe.shape[1:] != (self.embed,) or \
+                not np.allclose(self.keys(probe), probe_keys, atol=2e-2):
+            self.problem = "%s was keyed by a different entorhinal -- rebuild it" % path.name
+            return
+        self.bank_keys = keys.astype(np.float32)
         self.bank_labels = saved["labels"].astype(np.int64)
         self.bank_sources = [str(s) for s in saved["sources"]]
-        #  Which memories cortex also trained on, and which arrived by storage
-        #  alone -- shown in the dashboard's database view.
-        self.bank_trained = (saved["trained"].astype(bool) if "trained" in saved.files
-                             else np.ones(len(self.bank_labels), bool))
         self._where = None
         #  The names the store holds memories of: an answer among them is
         #  familiar, and is read with expertise (brain.perceive).
         self.known = set(np.unique(self.bank_labels).tolist())
-        self.reindex()
 
     def index_of(self, source: str) -> int:
         """A stored memory's position, from its source id (each id is unique)."""
-        if getattr(self, "_where", None) is None:
+        if self._where is None:
             self._where = {s: i for i, s in enumerate(self.bank_sources)}
         return self._where.get(source, -1)
+
+    def source(self, index: int) -> str:
+        return self.bank_sources[index] if 0 <= index < len(self.bank_sources) else ""
 
     def load_episodes(self) -> None:
         meta = self.directory / "episodes.json"
@@ -220,59 +275,30 @@ class Hippocampus:
     def size(self) -> tuple[int, int]:
         return len(self.bank_labels), len(self.kept)
 
-    # -- keys and the index -------------------------------------------------
+    # -- search ----------------------------------------------------------------
     @torch.no_grad()
     def keys(self, vectors: np.ndarray) -> np.ndarray:
         device = next(self.entorhinal.parameters()).device
-        out = []
-        for start in range(0, len(vectors), 4096):
-            chunk = torch.from_numpy(vectors[start:start + 4096]).to(device)
-            out.append(self.entorhinal(chunk).cpu().numpy())
-        return (np.concatenate(out) if out
-                else np.zeros((0, C.KEY_DIM), np.float32)).astype(np.float32)
+        x = torch.from_numpy(np.atleast_2d(np.asarray(vectors, np.float32))).to(device)
+        return self.entorhinal(x).float().cpu().numpy()
 
-    def reindex(self) -> None:
-        """Rebuild the searchable store after the bank changes."""
-        self._keys = self.keys(self.bank_vectors)
-        try:
-            import faiss
-            index = faiss.IndexFlatIP(C.KEY_DIM)
-            if len(self._keys):
-                index.add(self._keys)
-            self._index = index
-        except Exception:                                     # noqa: BLE001
-            self._index = None
-
-    # -- recall --------------------------------------------------------------
-    def recall(self, vectors: np.ndarray, names: list[str], k: int = C.MEMORY_K):
-        """Consolidated memory -> list per query of [(similarity, label, 1, ("bank", source))]."""
-        if self._keys is None or not len(self._keys):
-            return [[] for _ in range(len(vectors))]
-        queries = self.keys(np.atleast_2d(vectors).astype(np.float32))
-        k = min(k, len(self._keys))
-        if self._index is not None:
-            similarity, index = self._index.search(queries, k)
-        else:
-            scores = queries @ self._keys.T
-            index = np.argsort(-scores, axis=1)[:, :k]
-            similarity = np.take_along_axis(scores, index, axis=1)
-        return [[(float(s), int(self.bank_labels[i]), 1.0,
-                  ("bank", self.bank_sources[i] if self.bank_sources else ""))
-                 for s, i in zip(row_s, row_i) if i >= 0]
-                for row_s, row_i in zip(similarity, index)]
-
-    def activation(self, vector: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """This percept's entorhinal key, and its cosine with EVERY stored key.
+    def search(self, vector: np.ndarray, k: int = C.MEMORY_K):
+        """One percept -> (its key, its cosine with EVERY stored key, the k nearest).
 
         The store read as one layer of units whose weights are the stored
-        keys -- what the dashboard's RAG view draws. recall() searches these
-        same keys exactly (faiss IndexFlatIP), so its k nearest are this
-        vector's k largest.
+        keys: the dashboard draws that whole layer, and the k recalled are
+        exactly its k most active units. Exact search -- one matrix product
+        over 339,364 x 256 keys, ~10 ms on the CPU.
         """
-        if self._keys is None or not len(self._keys):
-            return np.zeros(C.KEY_DIM, np.float32), np.zeros(0, np.float32)
-        key = self.keys(np.atleast_2d(np.asarray(vector, np.float32)))[0]
-        return key, self._keys @ key
+        if not len(self.bank_keys):
+            return (np.zeros(C.KEY_DIM, np.float32), np.zeros(0, np.float32), [])
+        key = self.keys(vector)[0]
+        similarity = self.bank_keys @ key
+        k = min(k, len(similarity))
+        top = np.argpartition(-similarity, k - 1)[:k]
+        top = top[np.argsort(-similarity[top])]
+        recalled = [(float(similarity[i]), int(self.bank_labels[i]), int(i)) for i in top]
+        return key, similarity, recalled
 
     def episode_scores(self, vector: np.ndarray) -> np.ndarray:
         """Cosine between this input and every episode you taught."""
